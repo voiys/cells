@@ -507,6 +507,8 @@ given); another browser's poll waits for its own commands."
                            (setf (bridge-queue bridge)
                                  (delete pending (bridge-queue bridge)))))
         (let ((waker (bt2:with-lock-held ((bridge-lock bridge))
+                         (when bridge.stopping-p
+                           (error 'chrome-offline))
                          (setf (gethash pending.id bridge.pending) pending
                                bridge.queue (append bridge.queue (list pending)))
                          (poll-waker bridge target))))
@@ -532,6 +534,9 @@ given); another browser's poll waits for its own commands."
                                          doctor; if it persists, reload 'Nodecode Chrome Connector' at ~
                                          ~a."
                                timeout (browser-label target) (extension-page target)))
+                      ((< 1 (length mine))
+                       (format nil "Timed out after ~as: ~a" timeout
+                               (two-profiles-text target mine bridge.name)))
                       ((and (zerop (length mine)) (plusp (length profiles)))
                        (format nil "Timed out after ~as: ~a"
                                timeout (wrong-browser-text target profiles)))
@@ -779,8 +784,18 @@ bridge's extension and which browser family its request is from."
                        (when (client-gone-p env)
                          (when woken (bt2:signal-semaphore waker))
                          (return (none)))
-                       (nlk:when-let (pending (bt2:with-lock-held ((bridge-lock bridge))
-                                                (take-pending-for bridge poll-browser)))
+                       (nlk:when-let (pending
+                                      (bt2:with-lock-held ((bridge-lock bridge))
+                                        ;; Only hand a command over while this browser
+                                        ;; still has exactly one profile polling: another
+                                        ;; profile may have arrived since the send check.
+                                        ;; A legacy poller without ?instance= is not in
+                                        ;; instances (zero live), and one profile is fine;
+                                        ;; two or more of this browser wait for one to go.
+                                        (when (<= (length (profiles-of-browser
+                                                           (%live-profiles bridge) poll-browser))
+                                                  1)
+                                          (take-pending-for bridge poll-browser))))
                          (setf pending.delivered-at (get-universal-time))
                          (return (answer (nlk:json-object
                                           "type" "command"

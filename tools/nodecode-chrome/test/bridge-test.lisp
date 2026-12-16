@@ -528,3 +528,72 @@ outlives CLACK:STOP when nobody joins the handler that owns it."
       (is (eq :interrupted (catch 'interrupted (chrome::start-bridge :port port)))))
     (is (null (listener-threads-for-port port)) "no orphaned listener after the unwind")
     (is (not (nle:await-port port :attempts 1)) "port refuses after the unwind")))
+
+(deftest chrome-cell-bridge-two-profiles-race-leaves-the-command-queued ()
+  ;; A command enqueued for a single profile must not be taken after a second
+  ;; profile of the same browser starts polling before a poll wakes (ttla
+  ;; ChromeBridgeProfiles): it waits until one profile is live again.
+  (with-saved-globals ((chrome::*long-poll-seconds* 0.15)
+                       (chrome::*profile-quiet-seconds* 5))
+    (with-chrome-bridge (port bridge :browser "chrome")
+      (let ((a (chrome::%make-poller :browser "chrome"))
+            (b (chrome::%make-poller :browser "chrome"))
+            (pending (chrome::%make-pending :id "p-race" :action "tab.list"
+                                             :browser "chrome"
+                                             :params (nlk:make-json-object))))
+        (setf (chrome::poller-seen a) (get-universal-time)
+              (chrome::poller-seen b) (get-universal-time))
+        (setf (gethash "a" (chrome::bridge-instances bridge)) a
+              (gethash "b" (chrome::bridge-instances bridge)) b
+              (gethash "p-race" (chrome::bridge-pending bridge)) pending
+              (chrome::bridge-queue bridge) (list pending))
+        (multiple-value-bind (status body)
+            (bridge-http port :get
+                         "/next?name=Nodecode%20Chrome%20Connector%20fake&instance=a&browser=chrome"
+                         :origin +fake-origin+ :secret (chrome::bridge-secret bridge)
+                         :timeout 2)
+          (is (eql status 200))
+          (is (equal "none" (nlk:json-value body :text "type")))
+          (is (null (chrome::pending-delivered-at pending)))
+          (is (eql 1 (length (chrome::bridge-queue bridge)))))
+        ;; One profile goes quiet: the remaining profile gets the command.
+        (setf (chrome::poller-seen b) (- (get-universal-time) 60))
+        (multiple-value-bind (status body)
+            (bridge-http port :get
+                         "/next?name=Nodecode%20Chrome%20Connector%20fake&instance=a&browser=chrome"
+                         :origin +fake-origin+ :secret (chrome::bridge-secret bridge)
+                         :timeout 2)
+          (is (eql status 200))
+          (is (equal "command" (nlk:json-value body :text "type")))
+          (is (equal "tab.list" (nlk:json-value (nlk:json-value body :object "command")
+                                                 :text "action")))
+          (is (not (null (chrome::pending-delivered-at pending)))))))))
+
+(deftest chrome-cell-bridge-send-past-stop-check-does-not-wait-out-timeout ()
+  ;; The precheck can pass, then stop-bridge runs before the enqueue lock
+  ;; (ttla ChromeBridgeStop): the send must fail offline at once, never append
+  ;; behind the stopped acceptor and wait out its timeout.
+  (with-chrome-bridge (port bridge)
+    (let ((started nil) (outcome nil) (elapsed nil))
+      (let ((thread nil))
+        (bt2:with-lock-held ((chrome::bridge-lock bridge))
+          (setf thread
+                (bt2:make-thread
+                 (lambda ()
+                   (setf started t)
+                   (let ((start (get-internal-real-time)))
+                     (setf outcome
+                           (handler-case
+                               (progn (chrome::bridge-send bridge "tab.list" nil :timeout 0.5)
+                                      :returned)
+                             (chrome:chrome-offline () :offline)
+                             (chrome:chrome-command-failed () :failed)
+                             (chrome:chrome-timeout () :timeout)))
+                     (setf elapsed (/ (- (get-internal-real-time) start)
+                                      internal-time-units-per-second))))))
+          (loop repeat 100 until started do (sleep 0.01))
+          (sleep 0.05)
+          (setf (chrome::bridge-stopping-p bridge) t))
+        (bt2:join-thread thread))
+      (is (eq outcome :offline))
+      (is (< elapsed 0.3)))))
