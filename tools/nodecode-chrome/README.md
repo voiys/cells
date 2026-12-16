@@ -23,12 +23,13 @@ the cell and the extension is the consent: every session may drive Chrome.
 extension**, and for a session **Leave Chrome's focus alone** or **Bring Chrome
 forward**, which decides whether its actions leave Chrome's focus alone.
 
-One process on the machine serves the port. Any other process of the same
-home that runs the cell, such as a headless `nodecode rpc`, a bench or a second
-gateway, sends its commands through that one, and takes the port over once
-that one exits. A process of another home has no Chrome while the port is
-served, because the owner refuses its secret. `(chrome:status)` and any command
-say so.
+One process on the machine serves the port. Any other process that runs the
+cell, such as a headless `nodecode rpc`, a bench, a second gateway or another
+profile, sends its commands through that one, and takes the port over once
+that one exits. The extension copy and its secret live under the default
+home's `~/.nodecode/chrome-extension/` for every home on the machine, so any
+profile speaks the same secret. `(chrome:status)` and any command say who
+serves the port.
 
 Load the extension in one Chrome profile. Every profile that loads the folder
 shares its name and secret, so the bridge cannot tell which browser a command

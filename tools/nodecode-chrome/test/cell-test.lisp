@@ -33,7 +33,7 @@ settings and the registry restored on unwind."
             (is-values (status body) (bridge-http port :get "/status")
               (status eql 200) ((nlk:json-value body :text "version") "0.15.51.6"))
             (is (equal "0.15.51.6" (chrome::vendored-extension-version)))
-            ;; cells#14: the bridge holds this home's secret, kept 0600 in the folder
+            ;; cells#14: the bridge holds the connector's secret, kept 0600 in the folder
             ;; Chrome loads, and pins the extension loaded from there.
             (is (equal (chrome::bridge-token) (chrome::bridge-secret chrome::*bridge*)))
             (is (equal (chrome::bridge-token) (chrome::bridge-token)) "minted once")

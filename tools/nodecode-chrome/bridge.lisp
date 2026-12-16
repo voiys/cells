@@ -26,9 +26,10 @@
 ;;;;
 ;;;; The secret (cells#14): every request that moves a command -- GET /next,
 ;;;; POST /result, POST /command -- carries `Authorization: Bearer <secret>'.
-;;;; The cell mints one per home (BRIDGE-TOKEN, cell.lisp) into the
-;;;; extension's loadable copy, 0600, so only this user and the extension
-;;;; loaded from there read it. pi-chrome has none, and without it any local
+;;;; The cell mints one per machine (BRIDGE-TOKEN, cell.lisp) into the
+;;;; extension's loadable copy under the default home, 0600, so only this
+;;;; user and the extension loaded from there read it; every profile shares it.
+;;;; pi-chrome has none, and without it any local
 ;;;; process or other user on the machine could take commands off the queue,
 ;;;; forge their results, or drive Chrome through /command. A /next without it
 ;;;; takes nothing and hears "none" at once with the version header, so an
@@ -38,14 +39,15 @@
 ;;;;
 ;;;; A second process (nodecode#169). The port is the extension's, so one
 ;;;; process on the machine serves it. Any other that starts the cell -- a
-;;;; headless `nodecode rpc', a bench, a second gateway -- is pi-chrome's
-;;;; "client mode", a RELAY: each command goes to the owner as a POST
-;;;; /command carrying this home's secret, and the owner queues it beside its
-;;;; own. A relay tries the port every *RECLAIM-SECONDS*, and the first try
-;;;; that binds it (the owner exited) makes it the bridge, so the extension
-;;;; has a process to poll while any of the home's runs. An owner that refuses
-;;;; the secret -- another home's nodecode, a pi-chrome host -- leaves this
-;;;; process without Chrome: the command that tries says so, never the boot.
+;;;; headless `nodecode rpc', a bench, a second gateway, another profile -- is
+;;;; pi-chrome's "client mode", a RELAY: each command goes to the owner as a
+;;;; POST /command carrying the machine's secret, and the owner queues it
+;;;; beside its own. A relay tries the port every *RECLAIM-SECONDS*, and the
+;;;; first try that binds it (the owner exited) makes it the bridge, so the
+;;;; extension has a process to poll while any home's runs. An owner that
+;;;; refuses the secret -- a pi-chrome host, or a nodecode whose connector
+;;;; predates the shared one -- leaves this process without Chrome: the
+;;;; command that tries says so, never the boot.
 ;;;; POST /command is also what a real pi session that lost the port to us
 ;;;; sends, and curl's probe.
 
@@ -119,7 +121,7 @@ a long poll and a margin.")
   ;; still loaded from a release folder, or pi's own.
   (foreign-seen nil)
   (foreign-name nil)
-  ;; The per-home secret every command-moving request carries as a Bearer.
+  ;; The machine-wide secret every command-moving request carries as a Bearer.
   (secret "" :type string :read-only t)
   ;; The Origin the first authenticated request carried; any other is refused.
   (extension-origin nil)
@@ -638,8 +640,8 @@ process serves it, => a RELAY through that one, watching the port."
 
 (defun refused-secret-text (relay)
   (format nil "127.0.0.1:~d is served by a Chrome bridge in another process that refuses ~
-               this home's secret: a nodecode of another home, or a pi-chrome host. Chrome ~
-               works from the process that serves it."
+               this machine's secret: a pi-chrome host, or a nodecode whose connector ~
+               predates the shared one. Chrome works from the process that serves it."
           relay.port))
 
 (defun relay-send (relay action params &key (timeout *send-timeout-seconds*))

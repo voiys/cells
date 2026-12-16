@@ -100,19 +100,39 @@ bound, else a fresh one), playing the process that serves it."
             (is (not (search "page.click failed: page.click" (princ-to-string condition))))))))))
 
 (deftest chrome-cell-relay-refused-secret-is-said-by-the-command ()
-  ;; Another home's nodecode serves the port: no Chrome here, said where it is asked.
+  ;; A bridge with another secret serves the port (pi-chrome, or a nodecode from
+  ;; before the shared connector): no Chrome here, said where it is asked.
   (let ((port nil))
     (with-owner (port owner)
       (with-relay (relay port (chrome::make-bridge-secret))
         (with-cell-stop ((owner-extension port owner #'echo-handler))
           (is-present (condition (signals-error chrome:chrome-offline
                                    (chrome::bridge-send relay "tab.list" nil :timeout 5)))
-            "the owner refuses this home's secret: CHROME-OFFLINE"
-            (is (search "refuses this home's secret" (princ-to-string condition)))
+            "the owner refuses this machine's secret: CHROME-OFFLINE"
+            (is (search "refuses this machine's secret" (princ-to-string condition)))
             (is (search (princ-to-string port) (princ-to-string condition))))
-          (is (search "refuses this home's secret" (chrome:status)))
-          (is (search "refuses this home's secret" (chrome::connection-line)))
+          (is (search "refuses this machine's secret" (chrome:status)))
+          (is (search "refuses this machine's secret" (chrome::connection-line)))
           (is (eq chrome::*bridge* relay) "a refusal is no takeover"))))))
+
+(deftest chrome-cell-two-homes-share-one-connector-secret ()
+  ;; Profiles are two homes on one machine; the connector folder, its secret and
+  ;; its port are the machine's, so a gateway of another home serves or relays
+  ;; without a secret refusal.
+  (let ((port nil)
+        (other (merge-pathnames "profiles/other/"
+                                (uiop:ensure-directory-pathname nlk:*home*))))
+    (ensure-directories-exist other)
+    (let ((secret (chrome::bridge-token)))
+      (with-owner (port owner :secret secret)
+        (with-relay (relay port (let ((nlk:*home* other)) (chrome::bridge-token)))
+          (is (equal secret (chrome::relay-secret relay)))
+          (is (equal (let ((nlk:*home* other)) (chrome::extension-directory))
+                     (chrome::extension-directory)))
+          (with-cell-stop ((owner-extension port owner #'echo-handler))
+            (is (equal "tab.list" (nlk:json-value (chrome::bridge-send relay "tab.list" nil
+                                                                       :timeout 5)
+                                                  :text "action")))))))))
 
 (deftest chrome-cell-relay-takes-the-port-when-the-owner-exits ()
   (with-saved-globals ((chrome::*reclaim-seconds* 0.1))

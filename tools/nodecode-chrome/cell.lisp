@@ -86,11 +86,21 @@ the file manager, or NIL.")
 (defun shipped-extension-directory ()
   (asdf:system-relative-pathname "nodecode-chrome" "browser-extension/"))
 
+(defun connector-home ()
+  "The default home, where the machine's one Chrome connector lives. Chrome is
+one browser and 127.0.0.1:17318 one port for every profile, so the extension
+copy and its secret are the machine's, not a home's: a profile's gateway
+serves or relays the same bridge as the default home's instead of colliding."
+  ;; The default home is the profiles directory's parent: ~/.nodecode/profiles/
+  ;; under ~/.nodecode/, and a test's scratch profiles/ under its scratch home.
+  (let ((profiles (uiop:ensure-directory-pathname nlk:*profiles-directory*)))
+    (uiop:ensure-directory-pathname (uiop:pathname-parent-directory-pathname profiles))))
+
 (defun extension-directory ()
-  "The folder the operator loads unpacked: a copy under the home, because the
-shipped folder moves with every release and Chrome reloads an unpacked
-extension from the folder it was loaded from."
-  (nlk:home "chrome-extension/"))
+  "The folder the operator loads unpacked: one copy per machine under the
+default home, because the shipped folder moves with every release and Chrome
+reloads an unpacked extension from the folder it was loaded from."
+  (merge-pathnames "chrome-extension/" (connector-home)))
 
 (defun manifest-field (directory key)
   (ignore-errors
