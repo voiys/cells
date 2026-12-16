@@ -19,6 +19,13 @@ The cell copies the extension to `~/.nodecode/chrome-extension/`, and
 **Install the extension** in `/chrome` asks which Chromium browser to load it
 in the first time (Chrome is the default; `/chrome browser` changes the choice
 later), opens that browser's extensions page, and names the folder to load.
+The browser dialog probes what is installed, running and the system default
+(macOS app bundles and LaunchServices, Linux PATH executables and
+`xdg-settings`, Windows install paths, PATH and `tasklist`) and marks each row
+with what it found; when none can be detected every browser stays available.
+Opening uses the resolved app bundle or executable where there is one
+(`cmd /c start` on Windows), and a choice that is not installed answers a line
+naming it and pointing at `/chrome browser`.
 Loading the cell and the extension is the consent: every session may drive the
 browser.
 

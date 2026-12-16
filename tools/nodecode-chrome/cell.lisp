@@ -72,14 +72,58 @@ Rules:
   "What (help :chrome) answers while the cell runs.")
 
 (defparameter *chromium-browsers*
-  '(("chrome" "Google Chrome" "chrome://extensions" "Google Chrome" ("google-chrome-stable" "google-chrome"))
-    ("chromium" "Chromium" "chrome://extensions" "Chromium" ("chromium" "chromium-browser"))
-    ("brave" "Brave" "brave://extensions" "Brave Browser" ("brave-browser" "brave"))
-    ("edge" "Microsoft Edge" "edge://extensions" "Microsoft Edge" ("microsoft-edge-stable" "microsoft-edge"))
-    ("vivaldi" "Vivaldi" "vivaldi://extensions" "Vivaldi" ("vivaldi-stable" "vivaldi"))
-    ("arc" "Arc" "arc://extensions" "Arc" nil))
-  "Chromium-based browsers /chrome knows: id, name, extensions page, macOS app
-name, and Linux executables. The extension speaks the same chrome.* APIs and
+  '((:id "chrome" :name "Google Chrome" :page "chrome://extensions"
+     :mac-app "Google Chrome.app" :mac-bundle "com.google.Chrome"
+     :mac-process "Google Chrome"
+     :linux-exes ("google-chrome-stable" "google-chrome")
+     :linux-processes ("chrome")
+     :windows-paths (("Google" "Chrome" "Application" "chrome.exe"))
+     :windows-commands ("chrome.exe" "chrome")
+     :windows-processes ("chrome.exe"))
+    (:id "chromium" :name "Chromium" :page "chrome://extensions"
+     :mac-app "Chromium.app" :mac-bundle "org.chromium.Chromium"
+     :mac-process "Chromium"
+     :linux-exes ("chromium" "chromium-browser")
+     :linux-processes ("chromium" "chromium-browser")
+     :windows-paths (("Chromium" "Application" "chrome.exe"))
+     :windows-commands ("chromium.exe" "chromium")
+     :windows-processes ("chromium.exe"))
+    (:id "brave" :name "Brave" :page "brave://extensions"
+     :mac-app "Brave Browser.app" :mac-bundle "com.brave.Browser"
+     :mac-process "Brave Browser"
+     :linux-exes ("brave-browser" "brave")
+     :linux-processes ("brave" "brave-browser")
+     :windows-paths (("BraveSoftware" "Brave-Browser" "Application" "brave.exe"))
+     :windows-commands ("brave.exe" "brave" "brave-browser")
+     :windows-processes ("brave.exe"))
+    (:id "edge" :name "Microsoft Edge" :page "edge://extensions"
+     :mac-app "Microsoft Edge.app" :mac-bundle "com.microsoft.edgemac"
+     :mac-process "Microsoft Edge"
+     :linux-exes ("microsoft-edge-stable" "microsoft-edge")
+     :linux-processes ("msedge")
+     :windows-paths (("Microsoft" "Edge" "Application" "msedge.exe"))
+     :windows-commands ("msedge.exe" "msedge")
+     :windows-processes ("msedge.exe"))
+    (:id "vivaldi" :name "Vivaldi" :page "vivaldi://extensions"
+     :mac-app "Vivaldi.app" :mac-bundle "com.vivaldi.Vivaldi"
+     :mac-process "Vivaldi"
+     :linux-exes ("vivaldi-stable" "vivaldi")
+     :linux-processes ("vivaldi" "vivaldi-bin")
+     :windows-paths (("Vivaldi" "Application" "vivaldi.exe"))
+     :windows-commands ("vivaldi.exe" "vivaldi")
+     :windows-processes ("vivaldi.exe"))
+    (:id "arc" :name "Arc" :page "arc://extensions"
+     :mac-app "Arc.app" :mac-bundle "company.thebrowser.Browser"
+     :mac-process "Arc"
+     :linux-exes nil
+     :linux-processes nil
+     :windows-paths (("Arc" "Arc.exe") ("Programs" "Arc" "Arc.exe"))
+     :windows-commands ("arc.exe" "arc")
+     :windows-processes ("arc.exe")))
+  "Chromium-based browsers /chrome knows, as plists: id, name, extensions page,
+and per-OS metadata (macOS app bundle name, bundle id and process name, Linux
+executables and process names, Windows install path segments, commands and
+process names). The extension speaks the same chrome.* APIs and
 chrome-extension:// origin in all of them.")
 
 (defparameter *config-read* #'nle:config-get
@@ -93,25 +137,276 @@ chrome-extension:// origin in all of them.")
 chrome.browser setting at start.")
 
 (defun browser-entry (id)
-  (find id *chromium-browsers* :key #'first :test #'string-equal))
+  (find id *chromium-browsers* :key (lambda (entry) (getf entry :id)) :test #'string-equal))
+
+(defun browser-ids ()
+  (mapcar (lambda (entry) (getf entry :id)) *chromium-browsers*))
 
 (defun browser-name (id)
-  (second (browser-entry id)))
+  (getf (browser-entry id) :name))
 
 (defun browser-page (id)
-  (third (browser-entry id)))
+  (getf (browser-entry id) :page))
 
-(defun browser-openers (id)
-  "The commands that show BROWSER ID's extensions page on this OS."
+(defun mac-app-name (entry)
+  "ENTRY's macOS app name without the .app suffix, the form `open -a' takes."
+  (let ((app (getf entry :mac-app)))
+    (if (and app (uiop:string-suffix-p app ".app"))
+        (subseq app 0 (- (length app) 4))
+        app)))
+
+(defun current-os ()
+  "The operating system as one keyword: :MACOS, :WINDOWS or :LINUX."
+  (cond ((uiop:os-macosx-p) :macos)
+        ((uiop:os-windows-p) :windows)
+        (t :linux)))
+
+(defun browser-openers (id &key (os (current-os)) resolved)
+  "The commands that show BROWSER ID's extensions page on OS. RESOLVED, when
+given, is the installed app bundle or executable path to run instead of the
+registry's name: macOS opens the bundle, Linux runs the executable, Windows
+starts it through cmd."
   (let ((entry (browser-entry id)))
     (when entry
-      (destructuring-bind (key name page app exes) entry
-        (declare (ignore key name))
-        (cond ((uiop:os-macosx-p) (when app (list (list "open" "-a" app page))))
-              ((uiop:os-windows-p) '())
-              (t (loop for exe in exes collect (list exe page))))))))
+      (let ((page (browser-page id)))
+        (ecase os
+          (:macos (list (list "open" "-a" (or resolved (mac-app-name entry)) page)))
+          (:windows (list (list "cmd" "/c" "start" ""
+                                (or resolved (first (getf entry :windows-commands)))
+                                page)))
+          (:linux (if resolved
+                      (list (list resolved page))
+                      (loop for exe in (getf entry :linux-exes)
+                            collect (list exe page)))))))))
 
-(defparameter *open-command* #'browser-openers
+;;; --- which browsers this machine has --------------------------------------
+;;; The registry is the vocabulary; these probes answer what is installed,
+;;; running and default here. Each OS fact has one seam a test stubs, so no
+;;; test depends on the apps on the host.
+
+(defun split-lines (text)
+  "TEXT split on CR or LF, empty lines dropped."
+  (loop with lines = '()
+        with start = 0
+        for index from 0 below (length text)
+        when (member (char text index) '(#\Newline #\Return))
+          do (when (< start index) (push (subseq text start index) lines))
+             (setf start (1+ index))
+        finally (when (< start (length text)) (push (subseq text start) lines))
+                (return (nreverse lines))))
+
+(defun executable-on-path (name)
+  "NAME's pathname in the first PATH directory holding it, or NIL."
+  (let ((names #+win32 (if (find #\. name)
+                           (list name)
+                           (mapcar (lambda (extension)
+                                     (concatenate 'string name extension))
+                                   (uiop:split-string (or (uiop:getenv "PATHEXT")
+                                                          ".COM;.EXE;.BAT;.CMD")
+                                                      :separator ";")))
+              #-win32 (list name)))
+    (loop for directory in (uiop:split-string (or (uiop:getenv "PATH") "")
+                                              :separator #+win32 ";" #-win32 ":")
+          for folder = (and (plusp (length directory))
+                            (ignore-errors (uiop:parse-native-namestring directory
+                                                                        :ensure-directory t)))
+          thereis (and folder
+                       (loop for file in names
+                             thereis (ignore-errors (probe-file (merge-pathnames file folder))))))))
+
+(defun process-command-list ()
+  "The command of every running process, as far as this OS lists it: ps on
+macOS and Linux, tasklist on Windows."
+  (if (uiop:os-windows-p)
+      (nlk:bind (((out _ _) (nlk:run-bounded '("tasklist" "/fo" "csv" "/nh") :seconds 2)))
+        (loop for line in (split-lines (or out ""))
+              for comma = (position #\, line)
+              for name = (string-trim "\"" (subseq line 0 (or comma (length line))))
+              when (plusp (length name)) collect name))
+      (nlk:bind (((out _ _) (nlk:run-bounded '("ps" "-A" "-o" "comm=") :seconds 2)))
+        (loop for line in (split-lines (or out ""))
+              for command = (string-trim " " line)
+              when (plusp (length command)) collect command))))
+
+(defparameter *mac-app-directories*
+  (list (uiop:parse-native-namestring "/Applications/" :ensure-directory t)
+        (uiop:parse-native-namestring "/System/Applications/" :ensure-directory t)
+        (merge-pathnames "Applications/" (user-homedir-pathname)))
+  "macOS folders an .app bundle is looked for in; tests bind this seam.")
+
+(defparameter *executable-lookup* #'executable-on-path
+  "Answers an executable name's pathname on PATH, or NIL; tests stub this seam.")
+
+(defparameter *windows-install-roots*
+  (lambda ()
+    (loop for name in '("LOCALAPPDATA" "PROGRAMFILES" "PROGRAMFILES(X86)")
+          for value = (uiop:getenv name)
+          when (and value (plusp (length value))) collect value))
+  "Answers the root folders a Windows browser installs under; tests stub this seam.")
+
+(defparameter *process-lister* #'process-command-list
+  "Answers the command of every running process; tests stub this seam.")
+
+(defun path-string (path)
+  "PATH as a native namestring with no trailing directory separator."
+  (string-right-trim '(#\/ #\\) (uiop:native-namestring path)))
+
+(defun mac-app-path (entry)
+  "The .app bundle pathname of browser ENTRY in *MAC-APP-DIRECTORIES*, or NIL."
+  (loop with app = (getf entry :mac-app)
+        for directory in *mac-app-directories*
+        for candidate = (merge-pathnames app directory)
+        for found = (uiop:directory-exists-p candidate)
+        when found return (uiop:ensure-directory-pathname found)))
+
+(defun path-under (root segments)
+  "The native pathname of SEGMENTS (folders then a file name) under ROOT."
+  (let ((directory (uiop:ensure-directory-pathname
+                    (if (stringp root)
+                        (uiop:parse-native-namestring root :ensure-directory t)
+                        root))))
+    (dolist (segment (butlast segments))
+      (setf directory (merge-pathnames (format nil "~a/" segment) directory)))
+    (merge-pathnames (car (last segments)) directory)))
+
+(defun windows-installed-path (entry roots)
+  "ENTRY's executable path under the first folder in ROOTS holding it, or NIL."
+  (loop for root in roots
+        thereis (loop for segments in (getf entry :windows-paths)
+                      for candidate = (ignore-errors (path-under root segments))
+                      when (and candidate (probe-file candidate))
+                        return (probe-file candidate))))
+
+(defun browser-installed-path (id &key (os (current-os)))
+  "Where browser ID is installed on OS, or NIL: its .app bundle pathname on
+macOS, its executable pathname on Linux and Windows."
+  (let ((entry (browser-entry id)))
+    (when entry
+      (ecase os
+        (:macos (mac-app-path entry))
+        (:linux (loop for exe in (getf entry :linux-exes)
+                      for found = (funcall *executable-lookup* exe)
+                      when found return found))
+        (:windows (or (windows-installed-path entry (funcall *windows-install-roots*))
+                      (loop for command in (getf entry :windows-commands)
+                            for found = (funcall *executable-lookup* command)
+                            when found return found)))))))
+
+(defun installed-browser-ids (&key (os (current-os)))
+  "The ids of the Chromium browsers installed on OS."
+  (loop for entry in *chromium-browsers*
+        for id = (getf entry :id)
+        when (browser-installed-path id :os os) collect id))
+
+(defun process-basename (command)
+  "COMMAND's executable name without directories or surrounding space."
+  (let* ((trimmed (string-trim (list #\Space #\Tab #\" #\Return) command))
+         (slash (position #\/ trimmed :from-end t))
+         (backslash (position #\\ trimmed :from-end t))
+         (start (1+ (max (or slash -1) (or backslash -1)))))
+    (subseq trimmed start)))
+
+(defun browser-running-p (id &key (os (current-os)) (commands (funcall *process-lister*)))
+  "Whether browser ID runs now: one of COMMANDS has its process name on OS."
+  (let ((entry (browser-entry id)))
+    (when entry
+      (let ((wanted (ecase os
+                      (:macos (list (getf entry :mac-process)))
+                      (:windows (getf entry :windows-processes))
+                      (:linux (getf entry :linux-processes)))))
+        (and (loop for command in commands
+                   for base = (process-basename command)
+                   thereis (member base wanted :test #'string-equal))
+             t)))))
+
+(defun running-browser-ids (&key (os (current-os)))
+  "The ids of the Chromium browsers running on OS."
+  (let ((commands (funcall *process-lister*)))
+    (loop for entry in *chromium-browsers*
+          for id = (getf entry :id)
+          when (browser-running-p id :os os :commands commands) collect id)))
+
+(defun bundle-id-browser (bundle-id)
+  "The browser id whose macOS bundle id is BUNDLE-ID, or NIL."
+  (loop for entry in *chromium-browsers*
+        when (and bundle-id (string-equal bundle-id (getf entry :mac-bundle)))
+          return (getf entry :id)))
+
+(defun default-browser-from-handlers (handlers)
+  "The browser id macOS's LaunchServices HANDLERS pick for https, else http, or NIL."
+  (flet ((handler-bundle (scheme)
+           (loop for handler in handlers
+                 when (equal scheme (nlk:json-value handler :text "LSHandlerURLScheme"))
+                   return (or (nlk:json-value handler :text "LSHandlerRoleAll")
+                              (nlk:json-value handler :text "LSHandlerRoleViewer")))))
+    (loop for scheme in '("https" "http")
+          for bundle = (handler-bundle scheme)
+          for id = (bundle-id-browser bundle)
+          when id return id)))
+
+(defparameter *launch-services-plist*
+  (merge-pathnames "Library/Preferences/com.apple.LaunchServices/com.apple.launchservices.secure.plist"
+                   (user-homedir-pathname))
+  "macOS's LaunchServices handler list; tests bind this seam.")
+
+(defun launch-services-handlers ()
+  "The LSHandler records in *LAUNCH-SERVICES-PLIST*, or NIL when unreadable."
+  (when (probe-file *launch-services-plist*)
+    (nlk:bind (((out _ status)
+                (nlk:run-bounded (list "plutil" "-extract" "LSHandlers" "json" "-o" "-"
+                                       (uiop:native-namestring *launch-services-plist*))
+                                :seconds 2)))
+      (when (and (eql status 0) out (plusp (length out)))
+        (ignore-errors
+         (let ((value (nlk:decode-json out)))
+           (coerce (or (nlk:json-value value :array) #()) 'list)))))))
+
+(defparameter *mac-handlers-reader* #'launch-services-handlers
+  "Answers macOS's LaunchServices handler records; tests stub this seam.")
+
+(defun default-browser-from-desktop-file (desktop)
+  "The browser id the freedesktop DESKTOP file name names, or NIL."
+  (let ((name (string-downcase (or desktop ""))))
+    (cond ((search "google-chrome" name) "chrome")
+          ((search "chromium" name) "chromium")
+          ((search "brave" name) "brave")
+          ((search "microsoft-edge" name) "edge")
+          ((search "vivaldi" name) "vivaldi")
+          ((uiop:string-prefix-p "arc" name) "arc"))))
+
+(defun xdg-default-browser ()
+  "What xdg-settings reports as this desktop's default web browser, or NIL."
+  (nlk:bind (((out _ status) (nlk:run-bounded '("xdg-settings" "get" "default-web-browser")
+                                              :seconds 2)))
+    (when (eql status 0)
+      (let ((text (and out (string-trim '(#\Space #\Tab #\Newline #\Return) out))))
+        (and text (plusp (length text)) text)))))
+
+(defparameter *xdg-settings-reader* #'xdg-default-browser
+  "Answers the xdg-settings default web browser desktop file; tests stub this seam.")
+
+(defun default-browser-id (&key (os (current-os)))
+  "This OS's default browser as a browser id, or NIL where it cannot be read."
+  (ecase os
+    (:macos (default-browser-from-handlers (funcall *mac-handlers-reader*)))
+    (:linux (default-browser-from-desktop-file (funcall *xdg-settings-reader*)))
+    (:windows nil)))
+
+(defparameter *installed-browsers* #'installed-browser-ids
+  "Answers the ids of the Chromium browsers installed here; tests stub this seam.")
+
+(defparameter *running-browsers* #'running-browser-ids
+  "Answers the ids of the Chromium browsers running here; tests stub this seam.")
+
+(defparameter *default-browser* #'default-browser-id
+  "Answers the system default browser id here, or NIL; tests stub this seam.")
+
+(defun installed-browser-openers (id)
+  "BROWSER-OPENERS for ID, naming its installed app or executable when found."
+  (let ((path (browser-installed-path id)))
+    (browser-openers id :resolved (and path (path-string path)))))
+
+(defparameter *open-command* #'installed-browser-openers
   "Answers the opener commands for a browser id; tests stub this seam.")
 
 (defparameter *folder-revealer* (and (uiop:os-macosx-p) '("open" "-R"))
@@ -320,33 +615,63 @@ when that exits; one that exited 0 handed the page to a running browser."
   (funcall *config-write* '("chrome" "browser") id)
   (setf *browser* id))
 
+(defun browser-available-p (id)
+  "Whether ID can be opened here: detection found it installed, or found no
+browsers at all (an unknown host), so the whole registry stays usable."
+  (let ((installed (funcall *installed-browsers*)))
+    (or (null installed) (member id installed :test #'string-equal))))
+
+(defun not-installed-text (id)
+  "The line a chosen browser detection did not find installed answers."
+  (format nil "~a is not installed on this machine; choose one with /chrome browser"
+          (browser-name id)))
+
+(defun browser-detail (entry installed running default)
+  "A browser row's detail: its extensions page and what was detected."
+  (let ((id (getf entry :id))
+        (notes '()))
+    (when installed
+      (push (if (member id installed :test #'string-equal) "installed" "not installed") notes))
+    (when (and default (string-equal id default)) (push "default" notes))
+    (when (member id running :test #'string-equal) (push "running" notes))
+    (if notes
+        (format nil "~a · ~{~a~^, ~}" (getf entry :page) (nreverse notes))
+        (getf entry :page))))
+
 (defun browser-dialog (&optional (command "/chrome onboard"))
-  "The dialog of every Chromium browser, the default marked; a row picks one."
-  (let ((current (or (chosen-browser) *browser* "chrome")))
+  "The dialog of every Chromium browser, installed, running and default marked;
+a row picks one."
+  (let ((current (or (chosen-browser) *browser* "chrome"))
+        (installed (funcall *installed-browsers*))
+        (running (funcall *running-browsers*))
+        (default (funcall *default-browser*)))
     (nle:list-dialog
      :title "Chrome browser"
      :summary "Which Chromium browser should load the extension? Chrome is the default"
      :rows (loop for entry in *chromium-browsers*
-                 for id = (first entry)
-                 collect (nle:run-row (second entry)
+                 for id = (getf entry :id)
+                 collect (nle:run-row (getf entry :name)
                                       (format nil "~a ~a" command id)
-                                      :detail (third entry)
+                                      :detail (browser-detail entry installed running default)
                                       :mark (if (string-equal id current) "●" "")
                                       :mark-tone :accent)))))
 
 (defun onboard-browser (id)
-  "Open browser ID's extensions page and show the folder to load unpacked."
-  (let ((folder (namestring (install-extension)))
-        (page (browser-page id)))
-    (open-extensions-page id)
-    (when *folder-revealer*
-      (nlk:bind (((pid _ _ process)
-                  (ignore-errors (nlk:spawn-program (append *folder-revealer* (list folder))
-                                                    :output nil :error-output nil))))
-        (when pid (nlk:spawn "chrome-onboard-reap" (nlk:wait-for-child pid process)))))
-    (format nil "Load unpacked at ~a, Developer mode on and left on: ~a ~
+  "Open browser ID's extensions page and show the folder to load unpacked; a
+browser detection did not find installed answers NOT-INSTALLED-TEXT."
+  (if (not (browser-available-p id))
+      (not-installed-text id)
+      (let ((folder (namestring (install-extension)))
+            (page (browser-page id)))
+        (open-extensions-page id)
+        (when *folder-revealer*
+          (nlk:bind (((pid _ _ process)
+                      (ignore-errors (nlk:spawn-program (append *folder-revealer* (list folder))
+                                                        :output nil :error-output nil))))
+            (when pid (nlk:spawn "chrome-onboard-reap" (nlk:wait-for-child pid process)))))
+        (format nil "Load unpacked at ~a, Developer mode on and left on: ~a ~
                  (remove any 'Pi Chrome Connector' first)"
-            page folder)))
+                page folder))))
 
 (defun do-onboard (args)
   "The /chrome onboard command: choose a browser first time, then open its
@@ -355,14 +680,16 @@ page and tell the operator the folder to load."
          (chosen (chosen-browser)))
     (cond
       ((plusp (length word))
-       (if (browser-entry word)
-           (progn
-             (unless (and chosen (string-equal chosen word))
-               (save-browser word))
-             (onboard-browser word))
+       (if (not (browser-entry word))
            (values (format nil "/chrome: ~a is not a browser it knows (~{~a~^, ~})"
-                           word (mapcar #'first *chromium-browsers*))
-                   (browser-dialog))))
+                           word (browser-ids))
+                   (browser-dialog))
+           (if (not (browser-available-p word))
+               (values (not-installed-text word) (browser-dialog))
+               (progn
+                 (unless (and chosen (string-equal chosen word))
+                   (save-browser word))
+                 (onboard-browser word)))))
       (chosen (onboard-browser chosen))
       (t (values "Which browser should load the extension? Chrome is the default; pick one:"
                  (browser-dialog))))))
@@ -377,7 +704,7 @@ page and tell the operator the folder to load."
                (browser-dialog "/chrome browser"))))
     ((not (browser-entry word))
      (values (format nil "/chrome: ~a is not a browser it knows (~{~a~^, ~})"
-                     word (mapcar #'first *chromium-browsers*))
+                     word (browser-ids))
              (browser-dialog "/chrome browser")))
     (t
      (save-browser word)
