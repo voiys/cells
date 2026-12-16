@@ -14,10 +14,16 @@
 settings and the registry restored on unwind."
   `(let ((,port-var (temp-gateway-port)))
      (declare (ignorable ,port-var))
-     ;; Onboard's openers are harmless stand-ins: a test never starts a browser.
+     ;; Onboard's opener and config seams are harmless stand-ins: a test never
+     ;; starts a browser or writes the operator's config.
      (with-saved-globals ((chrome::*bridge-port* ,port-var) chrome::*bridge*
-                          chrome::*screenshot-dir* chrome::*background* nle::*registered-commands*
-                          (chrome::*chrome-openers* '(("true"))) (chrome::*folder-revealer* nil))
+                          chrome::*screenshot-dir* chrome::*background* chrome::*browser*
+                          nle::*registered-commands*
+                          (chrome::*open-command*
+                           (lambda (browser) (declare (ignore browser)) '(("true"))))
+                          (chrome::*config-read* (lambda (path) (declare (ignore path)) "chrome"))
+                          (chrome::*config-write* (lambda (path value) (declare (ignore path value)) nil))
+                          (chrome::*folder-revealer* nil))
        ,@body)))
 
 (defun slash-chrome (args session-id)
@@ -48,7 +54,7 @@ settings and the registry restored on unwind."
             (is (null (chrome::session-background "s1")) "the section's background default"))
   (:stopped (is (null chrome::*bridge*))
             (is (not (nle:await-port port :attempts 1)) "stop closes the port"))
-  (:refused ("screenshot_dir" 5)))
+  (:refused ("screenshot_dir" 5) ("browser" "netscape")))
 
 (deftest chrome-cell-disabled-and-refused-configs (with-chrome-port (port))
   (with-cell-stop ((chrome-start "enabled" nil))
@@ -86,10 +92,10 @@ settings and the registry restored on unwind."
         (is (search "never polled" text) "bare /chrome says where the bridge stands")
         (is-present (rows (and dialog (nle::json-array dialog "rows"))) "and answers its panel"
           (is (equal '("/chrome status" "/chrome doctor" "/chrome onboard"
-                       "/chrome background on" "/chrome background off")
+                       "/chrome background on" "/chrome background off" "/chrome browser")
                      (map 'list (lambda (row) (nle::json-value row :text "run" "enter")) rows)) "a row runs each line")
-          (is (equal '("" "" "" "●" "") (map 'list (lambda (row) (nle::json-value row :string "mark")) rows)))))
-      (is (= 3 (length (nle::json-array (nth-value 1 (slash-chrome "" nil)) "rows"))) "no session, no background rows")
+          (is (equal '("" "" "" "●" "" "") (map 'list (lambda (row) (nle::json-value row :string "mark")) rows)))))
+      (is (= 4 (length (nle::json-array (nth-value 1 (slash-chrome "" nil)) "rows"))) "no session, no background rows")
       (is (search "No session bound" (slash-chrome "background on" nil)))
       (let ((text (slash-chrome "onboard" sid)))
         (is (search "chrome://extensions" text))
@@ -148,10 +154,55 @@ settings and the registry restored on unwind."
     (is (not (search "// local mark" (uiop:read-file-string worker))))))
 
 (deftest chrome-cell-onboard-knows-the-chromium-browsers ()
-  (dolist (name '("Chromium" "Brave" "Microsoft Edge" "Vivaldi" "Arc"))
-    (is (member name chrome::*chromium-browsers* :key #'first :test #'equal)))
-  (let ((openers (chrome::chromium-openers)))
-    #+darwin (is (member '("open" "-a" "Brave Browser" "brave://extensions")
-                         openers :test #'equal))
-    #-darwin (is (member '("brave-browser" "brave://extensions")
-                         openers :test #'equal))))
+  (dolist (id '("chromium" "brave" "edge" "vivaldi" "arc"))
+    (is (chrome::browser-entry id)))
+  (let ((openers (chrome::browser-openers "brave")))
+    (cond ((uiop:os-macosx-p)
+           (is (equal '(("open" "-a" "Brave Browser" "brave://extensions")) openers)))
+          ((uiop:os-windows-p)
+           (is (null openers)))
+          (t (is (equal '(("brave-browser" "brave://extensions")
+                          ("brave" "brave://extensions"))
+                        openers))))))
+
+(deftest chrome-cell-onboard-asks-for-the-browser-first-time (with-chrome-session (sid))
+  (with-chrome-port (port)
+    (let ((saved nil))
+      (with-saved-globals ((chrome::*config-read* (lambda (path)
+                                                     (declare (ignore path))
+                                                     saved))
+                           (chrome::*config-write* (lambda (path value)
+                                                     (declare (ignore path))
+                                                     (setf saved value))))
+        (with-cell-stop ((chrome-start "background" t))
+          (multiple-value-bind (text dialog) (slash-chrome "onboard" sid)
+            (is (search "Chrome is the default" text))
+            (is-present (rows (and dialog (nle::json-array dialog "rows")))
+              "the first onboard offers every browser"
+              (is (equal '("/chrome onboard chrome" "/chrome onboard chromium"
+                           "/chrome onboard brave" "/chrome onboard edge"
+                           "/chrome onboard vivaldi" "/chrome onboard arc")
+                         (map 'list (lambda (row) (nle::json-value row :text "run" "enter"))
+                              rows)))
+              (is (equal '("●" "" "" "" "" "")
+                         (map 'list (lambda (row) (nle::json-value row :string "mark")) rows)))))
+          (is (null saved) "nothing is saved before the operator picks")
+          (let ((text (slash-chrome "onboard brave" sid)))
+            (is (equal "brave" saved))
+            (is (search "brave://extensions" text))
+            (is (search (namestring (chrome::extension-directory)) text)))
+          (is (equal "brave" chrome::*browser*))
+          ;; A later bare onboard uses the remembered browser.
+          (is (search "brave://extensions" (slash-chrome "onboard" sid)))
+          (multiple-value-bind (text dialog) (slash-chrome "browser" sid)
+            (is (search "Chrome browser: Brave" text))
+            (is-present (rows (and dialog (nle::json-array dialog "rows")))
+              "the browser dialog offers them again"
+              (is (equal "/chrome browser edge"
+                         (nle::json-value (aref rows 3) :text "run" "enter")))
+              (is (equal '("" "" "●" "" "" "")
+                         (map 'list (lambda (row) (nle::json-value row :string "mark"))
+                              rows)))))
+          (is (search "Microsoft Edge" (slash-chrome "browser edge" sid)))
+          (is (equal "edge" saved))
+          (is (search "not a browser it knows" (slash-chrome "onboard netscape" sid))))))))

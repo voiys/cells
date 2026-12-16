@@ -14,6 +14,7 @@
 ;;;; Config, a sibling top-level key next to `cells':
 ;;;;   "cells": ["nodecode-chrome"],
 ;;;;   "chrome": {"enabled": true,
+;;;;              "browser": "chrome",
 ;;;;              "background": true,
 ;;;;              "screenshot_dir": "~/.nodecode/chrome-screenshots"}
 ;;;;
@@ -71,28 +72,47 @@ Rules:
   "What (help :chrome) answers while the cell runs.")
 
 (defparameter *chromium-browsers*
-  '(("Google Chrome" "chrome://extensions" "Google Chrome" ("google-chrome-stable" "google-chrome"))
-    ("Chromium" "chrome://extensions" "Chromium" ("chromium" "chromium-browser"))
-    ("Brave" "brave://extensions" "Brave Browser" ("brave-browser" "brave"))
-    ("Microsoft Edge" "edge://extensions" "Microsoft Edge" ("microsoft-edge-stable" "microsoft-edge"))
-    ("Vivaldi" "vivaldi://extensions" "Vivaldi" ("vivaldi-stable" "vivaldi"))
-    ("Arc" "arc://extensions" "Arc" nil))
-  "Chromium-based browsers /chrome onboard knows: name, extensions page, macOS app
+  '(("chrome" "Google Chrome" "chrome://extensions" "Google Chrome" ("google-chrome-stable" "google-chrome"))
+    ("chromium" "Chromium" "chrome://extensions" "Chromium" ("chromium" "chromium-browser"))
+    ("brave" "Brave" "brave://extensions" "Brave Browser" ("brave-browser" "brave"))
+    ("edge" "Microsoft Edge" "edge://extensions" "Microsoft Edge" ("microsoft-edge-stable" "microsoft-edge"))
+    ("vivaldi" "Vivaldi" "vivaldi://extensions" "Vivaldi" ("vivaldi-stable" "vivaldi"))
+    ("arc" "Arc" "arc://extensions" "Arc" nil))
+  "Chromium-based browsers /chrome knows: id, name, extensions page, macOS app
 name, and Linux executables. The extension speaks the same chrome.* APIs and
 chrome-extension:// origin in all of them.")
 
-(defun chromium-openers ()
-  "The commands /chrome onboard tries, in order, to show the extensions page of
-an installed Chromium browser."
-  (cond ((uiop:os-macosx-p)
-         (loop for (name page app) in *chromium-browsers*
-               when app collect (list "open" "-a" app page)))
-        ((uiop:os-windows-p) '())
-        (t (loop for (name page app exes) in *chromium-browsers*
-                 append (loop for exe in exes collect (list exe page))))))
+(defparameter *config-read* #'nle:config-get
+  "The reader this cell asks for the operator's chosen browser.")
 
-(defparameter *chrome-openers* (chromium-openers)
-  "The commands /chrome onboard tries, in order, to show the browser's extensions page.")
+(defparameter *config-write* #'nle:config-set
+  "The writer this cell uses to remember the chosen browser; tests watch it here.")
+
+(defvar *browser* "chrome"
+  "The Chromium browser id the extension is loaded in, from the config's
+chrome.browser setting at start.")
+
+(defun browser-entry (id)
+  (find id *chromium-browsers* :key #'first :test #'string-equal))
+
+(defun browser-name (id)
+  (second (browser-entry id)))
+
+(defun browser-page (id)
+  (third (browser-entry id)))
+
+(defun browser-openers (id)
+  "The commands that show BROWSER ID's extensions page on this OS."
+  (let ((entry (browser-entry id)))
+    (when entry
+      (destructuring-bind (key name page app exes) entry
+        (declare (ignore key name))
+        (cond ((uiop:os-macosx-p) (when app (list (list "open" "-a" app page))))
+              ((uiop:os-windows-p) '())
+              (t (loop for exe in exes collect (list exe page))))))))
+
+(defparameter *open-command* #'browser-openers
+  "Answers the opener commands for a browser id; tests stub this seam.")
 
 (defparameter *folder-revealer* (and (uiop:os-macosx-p) '("open" "-R"))
   "The command /chrome onboard prefixes to the extension folder to show it in
@@ -183,11 +203,11 @@ posting to /command sends it as `Authorization: Bearer <secret>'."
                                      :mode #o600 :directory-mode #o700)
           secret))))
 
-(defun open-extensions-page ()
-  "Show the browser's extensions page with the first *CHROME-OPENERS* command
+(defun open-extensions-page (browser)
+  "Show BROWSER's extensions page with the first command *OPEN-COMMAND* gives
 that works: one still running after a second is a browser it started, reaped
 when that exits; one that exited 0 handed the page to a running browser."
-  (dolist (argv *chrome-openers*)
+  (dolist (argv (funcall *open-command* browser))
     (nlk:bind (((pid _ _ process)
                 (ignore-errors (nlk:spawn-program argv :output nil :error-output nil))))
       (when pid
@@ -289,6 +309,81 @@ when that exits; one that exited 0 handed the page to a running browser."
                 "?")
             warnings)))
 
+(defun chosen-browser ()
+  "The browser id remembered in the shared config, or NIL when never chosen."
+  (let ((value (funcall *config-read* '("chrome" "browser"))))
+    (and (stringp value) (plusp (length value))
+         (string-downcase (string-trim " " value)))))
+
+(defun save-browser (id)
+  "Remember browser ID in the shared config and for this image."
+  (funcall *config-write* '("chrome" "browser") id)
+  (setf *browser* id))
+
+(defun browser-dialog (&optional (command "/chrome onboard"))
+  "The dialog of every Chromium browser, the default marked; a row picks one."
+  (let ((current (or (chosen-browser) *browser* "chrome")))
+    (nle:list-dialog
+     :title "Chrome browser"
+     :summary "Which Chromium browser should load the extension? Chrome is the default"
+     :rows (loop for entry in *chromium-browsers*
+                 for id = (first entry)
+                 collect (nle:run-row (second entry)
+                                      (format nil "~a ~a" command id)
+                                      :detail (third entry)
+                                      :mark (if (string-equal id current) "●" "")
+                                      :mark-tone :accent)))))
+
+(defun onboard-browser (id)
+  "Open browser ID's extensions page and show the folder to load unpacked."
+  (let ((folder (namestring (install-extension)))
+        (page (browser-page id)))
+    (open-extensions-page id)
+    (when *folder-revealer*
+      (nlk:bind (((pid _ _ process)
+                  (ignore-errors (nlk:spawn-program (append *folder-revealer* (list folder))
+                                                    :output nil :error-output nil))))
+        (when pid (nlk:spawn "chrome-onboard-reap" (nlk:wait-for-child pid process)))))
+    (format nil "Load unpacked at ~a, Developer mode on and left on: ~a ~
+                 (remove any 'Pi Chrome Connector' first)"
+            page folder)))
+
+(defun do-onboard (args)
+  "The /chrome onboard command: choose a browser first time, then open its
+page and tell the operator the folder to load."
+  (let* ((word (string-downcase (string-trim " " args)))
+         (chosen (chosen-browser)))
+    (cond
+      ((plusp (length word))
+       (if (browser-entry word)
+           (progn
+             (unless (and chosen (string-equal chosen word))
+               (save-browser word))
+             (onboard-browser word))
+           (values (format nil "/chrome: ~a is not a browser it knows (~{~a~^, ~})"
+                           word (mapcar #'first *chromium-browsers*))
+                   (browser-dialog))))
+      (chosen (onboard-browser chosen))
+      (t (values "Which browser should load the extension? Chrome is the default; pick one:"
+                 (browser-dialog))))))
+
+(defun do-browser (args &aux (word (string-downcase (string-trim " " args))))
+  "The /chrome browser command: show or change the remembered Chromium browser."
+  (cond
+    ((zerop (length word))
+     (let ((id (or (chosen-browser) *browser* "chrome")))
+       (values (format nil "Chrome browser: ~a (choose one; Chrome is the default)"
+                       (browser-name id))
+               (browser-dialog "/chrome browser"))))
+    ((not (browser-entry word))
+     (values (format nil "/chrome: ~a is not a browser it knows (~{~a~^, ~})"
+                     word (mapcar #'first *chromium-browsers*))
+             (browser-dialog "/chrome browser")))
+    (t
+     (save-browser word)
+     (format nil "Chrome browser: ~a; load the extension there with /chrome onboard"
+             (browser-name word)))))
+
 (defun panel (session-id)
   "The dialog bare /chrome answers: a row for each thing it does, and for a
 session's own eval, whether its Chrome work stays in background tabs."
@@ -299,7 +394,8 @@ session's own eval, whether its Chrome work stays in background tabs."
             (list (nle:run-row "Status" "/chrome status" :detail "the bridge, the extension and this session's tabs")
                   (nle:run-row "Doctor" "/chrome doctor" :detail "probe the extension: its version, an evaluate, a page")
                   (nle:run-row "Install the extension" "/chrome onboard"
-                               :detail "open chrome://extensions and the folder to load unpacked"))
+                               :detail (format nil "open ~a and the folder to load unpacked"
+                                               (browser-page *browser*))))
             (when session
               (let ((on (session-background session-id)))
                 (list (nle:run-row "Leave Chrome's focus alone" "/chrome background on"
@@ -307,7 +403,10 @@ session's own eval, whether its Chrome work stays in background tabs."
                                    :mark (if on "●" "") :mark-tone :accent)
                       (nle:run-row "Bring Chrome forward" "/chrome background off"
                                    :detail "this session's actions take Chrome's focus"
-                                   :mark (if on "" "●") :mark-tone :accent))))))))
+                                   :mark (if on "" "●") :mark-tone :accent))))
+            (list (nle:run-row (format nil "Browser: ~a" (browser-name *browser*))
+                               "/chrome browser"
+                               :detail "which Chromium browser to drive: Chrome, Chromium, Brave, Edge, Vivaldi or Arc"))))))
 
 (defun run-subcommand (session-id args)
   (let* ((tokens (nlk:split-words args))
@@ -321,25 +420,19 @@ session's own eval, whether its Chrome work stays in background tabs."
         ("" (values (connection-line) (panel session-id)))
         ("status" (do-status session-id))
         ("background" (with-session (do-background session-id rest)))
+        ("browser" (do-browser rest))
         ("doctor" (do-doctor))
-         ;; Open chrome://extensions where a Chrome binary is on PATH.
-        ("onboard" (let ((folder (namestring (install-extension))))
-                     (open-extensions-page)
-                     (when *folder-revealer*
-                       (nlk:bind (((pid _ _ process)
-                                   (ignore-errors (nlk:spawn-program (append *folder-revealer* (list folder))
-                                                                     :output nil :error-output nil))))
-                         (when pid (nlk:spawn "chrome-onboard-reap" (nlk:wait-for-child pid process)))))
-                     (format nil "Load unpacked at chrome://extensions, Developer mode on ~
-                                  and left on: ~a (remove any 'Pi Chrome Connector' first)"
-                             folder)))
+        ("onboard" (do-onboard rest))
         (t (values (format nil "/chrome: ~a is not one of its choices" head) (panel session-id)))))))
 
 ;;; --- the entry ------------------------------------------------------------
 
 (nle:define-cell chrome
   (:section ("chrome")
-    (:guide "background decides whether actions keep Chrome's focus")
+    (:guide "browser picks the Chromium browser; background decides whether actions keep Chrome's focus")
+    ("browser" :choice :options '("chrome" "chromium" "brave" "edge" "vivaldi" "arc")
+               :default "chrome"
+               :doc "which Chromium browser the extension is loaded in; /chrome browser changes it")
     ("background" :boolean :default t
                   :doc "whether actions keep Chrome's focus by default; /chrome sets a session's own")
     ("screenshot_dir" :directory :default "chrome-screenshots/"
@@ -349,7 +442,8 @@ session's own eval, whether its Chrome work stays in background tabs."
   ;; relays through it (OPEN-BRIDGE, nodecode#169).
   (:start (lambda ()
             (setf *screenshot-dir* (setting :screenshot-dir)
-                  *background* (setting :background))
+                  *background* (setting :background)
+                  *browser* (setting :browser))
             (close-bridge)
             (install-extension)
             (setf *bridge* (open-bridge :version (vendored-extension-version)

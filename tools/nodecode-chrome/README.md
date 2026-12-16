@@ -16,8 +16,11 @@ active one. `(chrome:screenshot)` saves a file and returns its path.
 ## Setup
 
 The cell copies the extension to `~/.nodecode/chrome-extension/`, and
-**Install the extension** in `/chrome` names that folder to load at `chrome://extensions`. Loading
-the cell and the extension is the consent: every session may drive Chrome.
+**Install the extension** in `/chrome` asks which Chromium browser to load it
+in the first time (Chrome is the default; `/chrome browser` changes the choice
+later), opens that browser's extensions page, and names the folder to load.
+Loading the cell and the extension is the consent: every session may drive the
+browser.
 
 `/chrome` holds the operator's controls: **Status**, **Doctor**, **Install the
 extension**, and for a session **Leave Chrome's focus alone** or **Bring Chrome
@@ -33,8 +36,10 @@ serves the port.
 
 Any Chromium-based browser works with the same folder and bridge: Chromium,
 Brave, Microsoft Edge, Vivaldi and Arc load unpacked extensions and expose the
-same `chrome.*` APIs, and `/chrome onboard` tries each one's extensions page
-(`chrome://`, `brave://`, `edge://`, `vivaldi://`, `arc://extensions`).
+same `chrome.*` APIs, and each has its own extensions page (`chrome://extensions`,
+`brave://extensions`, `edge://extensions`, `vivaldi://extensions`,
+`arc://extensions`). The browser is remembered as `chrome.browser` in the
+shared config.
 
 Load the extension in one Chrome profile. Every profile that loads the folder
 shares its name and secret, so the bridge cannot tell which browser a command
@@ -42,9 +47,12 @@ or a tab id is for: while two poll, every command is refused with the fix, and
 **Status** says so.
 
 ```jsonc
-"chrome": {"enabled": true, "background": true,
+"chrome": {"enabled": true, "browser": "chrome", "background": true,
            "screenshot_dir": "~/.nodecode/chrome-screenshots"}
 ```
+
+`browser` is one of `chrome` (default), `chromium`, `brave`, `edge`, `vivaldi`
+or `arc`.
 
 ## Threat model
 
