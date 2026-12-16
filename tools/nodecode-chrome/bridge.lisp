@@ -83,102 +83,99 @@ a long poll and a margin.")
 ;;; --- browsers -------------------------------------------------------------
 
 (defparameter *chromium-browsers*
-  '(("chrome" "Google Chrome" "chrome://extensions" "Google Chrome" ("google-chrome-stable" "google-chrome"))
-    ("chromium" "Chromium" "chrome://extensions" "Chromium" ("chromium" "chromium-browser"))
-    ("brave" "Brave" "brave://extensions" "Brave Browser" ("brave-browser" "brave"))
-    ("edge" "Microsoft Edge" "edge://extensions" "Microsoft Edge" ("microsoft-edge-stable" "microsoft-edge"))
-    ("vivaldi" "Vivaldi" "vivaldi://extensions" "Vivaldi" ("vivaldi-stable" "vivaldi"))
-    ("arc" "Arc" "arc://extensions" "Arc" nil))
-  "Chromium-based browsers /chrome knows: id, name, extensions page, macOS app
-name, and Linux executables. The extension speaks the same chrome.* APIs and
-chrome-extension:// origin in all of them.")
-
-(defparameter *browser-locations*
-  '(("chrome"
-     :mac-bundle "com.google.Chrome"
+  '((:id "chrome" :name "Google Chrome" :page "chrome://extensions"
+     :mac-app "Google Chrome.app" :mac-bundle "com.google.Chrome"
      :mac-processes ("Google Chrome" "Google Chrome Helper")
-     :win-processes ("chrome.exe")
-     :win-exes ("chrome.exe" "chrome")
+     :linux-exes ("google-chrome-stable" "google-chrome")
      :linux-processes ("chrome")
      :win-paths (("Google" "Chrome" "Application" "chrome.exe"))
+     :win-exes ("chrome.exe" "chrome")
+     :win-processes ("chrome.exe")
      :user-data-mac ("Library" "Application Support" "Google" "Chrome")
      :user-data-linux (".config" "google-chrome")
      :user-data-win ("Google" "Chrome" "User Data"))
-    ("chromium"
-     :mac-bundle "org.chromium.Chromium"
+    (:id "chromium" :name "Chromium" :page "chrome://extensions"
+     :mac-app "Chromium.app" :mac-bundle "org.chromium.Chromium"
      :mac-processes ("Chromium" "Chromium Helper")
-     :win-processes ("chrome.exe" "chromium.exe")
-     :win-exes ("chromium.exe" "chromium")
-     :linux-processes ("chromium" "chrome")
+     :linux-exes ("chromium" "chromium-browser")
+     :linux-processes ("chromium" "chromium-browser")
      :win-paths (("Chromium" "Application" "chrome.exe"))
+     :win-exes ("chromium.exe" "chromium")
+     :win-processes ("chromium.exe")
      :user-data-mac ("Library" "Application Support" "Chromium")
      :user-data-linux (".config" "chromium")
      :user-data-win ("Chromium" "User Data"))
-    ("brave"
-     :mac-bundle "com.brave.Browser"
+    (:id "brave" :name "Brave" :page "brave://extensions"
+     :mac-app "Brave Browser.app" :mac-bundle "com.brave.Browser"
      :mac-processes ("Brave Browser" "Brave Browser Helper")
-     :win-processes ("brave.exe")
-     :win-exes ("brave.exe" "brave" "brave-browser")
+     :linux-exes ("brave-browser" "brave")
      :linux-processes ("brave" "brave-browser")
      :win-paths (("BraveSoftware" "Brave-Browser" "Application" "brave.exe"))
+     :win-exes ("brave.exe" "brave" "brave-browser")
+     :win-processes ("brave.exe")
      :user-data-mac ("Library" "Application Support" "BraveSoftware" "Brave-Browser")
      :user-data-linux (".config" "BraveSoftware" "Brave-Browser")
      :user-data-win ("BraveSoftware" "Brave-Browser" "User Data"))
-    ("edge"
-     :mac-bundle "com.microsoft.edgemac"
+    (:id "edge" :name "Microsoft Edge" :page "edge://extensions"
+     :mac-app "Microsoft Edge.app" :mac-bundle "com.microsoft.edgemac"
      :mac-processes ("Microsoft Edge" "Microsoft Edge Helper")
-     :win-processes ("msedge.exe")
-     :win-exes ("msedge.exe" "msedge")
+     :linux-exes ("microsoft-edge-stable" "microsoft-edge")
      :linux-processes ("msedge")
      :win-paths (("Microsoft" "Edge" "Application" "msedge.exe"))
+     :win-exes ("msedge.exe" "msedge")
+     :win-processes ("msedge.exe")
      :user-data-mac ("Library" "Application Support" "Microsoft Edge")
      :user-data-linux (".config" "microsoft-edge")
      :user-data-win ("Microsoft" "Edge" "User Data"))
-    ("vivaldi"
-     :mac-bundle "com.vivaldi.Vivaldi"
+    (:id "vivaldi" :name "Vivaldi" :page "vivaldi://extensions"
+     :mac-app "Vivaldi.app" :mac-bundle "com.vivaldi.Vivaldi"
      :mac-processes ("Vivaldi" "Vivaldi Helper")
-     :win-processes ("vivaldi.exe")
-     :win-exes ("vivaldi.exe" "vivaldi")
+     :linux-exes ("vivaldi-stable" "vivaldi")
      :linux-processes ("vivaldi" "vivaldi-bin")
      :win-paths (("Vivaldi" "Application" "vivaldi.exe"))
+     :win-exes ("vivaldi.exe" "vivaldi")
+     :win-processes ("vivaldi.exe")
      :user-data-mac ("Library" "Application Support" "Vivaldi")
      :user-data-linux (".config" "vivaldi")
      :user-data-win ("Vivaldi" "User Data"))
-    ("arc"
-     :mac-bundle "company.thebrowser.Browser"
+    (:id "arc" :name "Arc" :page "arc://extensions"
+     :mac-app "Arc.app" :mac-bundle "company.thebrowser.Browser"
      :mac-processes ("Arc" "Arc Helper")
-     :win-processes ("arc.exe")
-     :win-exes ("arc.exe" "arc")
+     :linux-exes nil
      :linux-processes ("arc")
      :win-paths (("Arc" "Arc.exe") ("Programs" "Arc" "Arc.exe"))
+     :win-exes ("arc.exe" "arc")
+     :win-processes ("arc.exe")
      :user-data-mac ("Library" "Application Support" "Arc" "User Data")
      :user-data-linux (".config" "arc" "User Data")
      :user-data-win ("Arc" "User Data")))
-  "Where each browser ID installs, runs and keeps its profiles, by OS:
-:MAC-PROCESSES, :WIN-PROCESSES and :LINUX-PROCESSES are process image names,
-:WIN-EXES and :WIN-PATHS locate Windows installs, and :USER-DATA-* name its
-user data directory.")
+  "Chromium-based browsers /chrome knows, one plist each: id, name, extensions
+page, and per-OS metadata — macOS app bundle name, bundle id and process names,
+Linux executables and process names, Windows install paths, commands and
+process names, and each OS's user data directory. The extension speaks the
+same chrome.* APIs and chrome-extension:// origin in all of them.")
 
 (defvar *browser* "chrome"
   "The Chromium browser id the extension is loaded in, from the config's
 chrome.browser setting at start.")
 
 (defun browser-entry (id)
-  (and (stringp id) (find id *chromium-browsers* :key #'first :test #'string-equal)))
+  (and (stringp id)
+       (find id *chromium-browsers* :key (lambda (entry) (getf entry :id))
+                              :test #'string-equal)))
 
 (defun browser-name (id)
-  (second (browser-entry id)))
+  (getf (browser-entry id) :name))
 
 (defun browser-page (id)
-  (third (browser-entry id)))
+  (getf (browser-entry id) :page))
 
 (defun browser-location (id key)
-  (and (stringp id) (getf (cdr (assoc id *browser-locations* :test #'string-equal)) key)))
+  (and (stringp id) (getf (browser-entry id) key)))
 
 (defun extension-page (&optional (browser *browser*))
   "BROWSER's extensions page, for messages and next steps."
   (or (browser-page browser) "chrome://extensions"))
-
 (defparameter *browser-labels*
   '(("chrome" . "Chrome")
     ("chromium" . "Chromium")

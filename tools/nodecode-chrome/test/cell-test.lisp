@@ -27,7 +27,12 @@ settings and the registry restored on unwind."
                           (chrome::*browser-installed-p* (lambda (id) (declare (ignore id)) t))
                           (chrome::*browser-running-p* (lambda (id) (declare (ignore id)) t))
                           (chrome::*extension-profile-status*
-                           (lambda (id) (declare (ignore id)) nil)))
+                           (lambda (id) (declare (ignore id)) nil))
+                          ;; Detection seams answer nothing installed here, so the
+                          ;; registry stays whole whatever the host has.
+                          (chrome::*installed-browsers* (lambda () nil))
+                          (chrome::*running-browsers* (lambda () nil))
+                          (chrome::*default-browser* (lambda () nil)))
        ,@body)))
 
 (defun slash-chrome (args session-id)
@@ -164,7 +169,8 @@ settings and the registry restored on unwind."
     (cond ((uiop:os-macosx-p)
            (is (equal '(("open" "-a" "Brave Browser" "brave://extensions")) openers)))
           ((uiop:os-windows-p)
-           (is (null openers)))
+           (is (equal '(("cmd" "/c" "start" "" "brave.exe" "brave://extensions"))
+                      openers)))
           (t (is (equal '(("brave-browser" "brave://extensions")
                           ("brave" "brave://extensions"))
                         openers))))))
@@ -475,3 +481,125 @@ settings and the registry restored on unwind."
       "a send timeout says where to reload"
       (is (search "brave://extensions" (princ-to-string condition)))
       (is (not (search "chrome://extensions" (princ-to-string condition)))))))
+(deftest chrome-cell-detects-installed-browsers-by-os ()
+  ;; macOS: app bundles under the bound folders.
+  (with-temp-directory (apps "apps")
+    (ensure-directories-exist (merge-pathnames "Brave Browser.app/" apps))
+    (ensure-directories-exist (merge-pathnames "Google Chrome.app/" apps))
+    (with-saved-globals ((chrome::*mac-app-directories* (list apps)))
+      (is (equal '("chrome" "brave") (chrome::installed-browser-ids :os :macos)))
+      (is (chrome::browser-installed-path "chrome" :os :macos))
+      (is (null (chrome::browser-installed-path "edge" :os :macos)))))
+  ;; Linux: executables on PATH.
+  (with-saved-globals ((chrome::*executable-lookup*
+                        (lambda (name)
+                          (when (member name '("chromium" "vivaldi-stable") :test #'string=)
+                            (make-pathname :name name :defaults (uiop:temporary-directory))))))
+    (is (equal '("chromium" "vivaldi") (chrome::installed-browser-ids :os :linux))))
+  ;; Windows: standard install path first, then command names on PATH.
+  (with-temp-directory (root "win")
+    (let ((exe (chrome::path-under root '("Google" "Chrome" "Application" "chrome.exe"))))
+      (ensure-directories-exist exe)
+      (with-open-file (out exe :direction :output) (write-string "" out))
+      (with-saved-globals ((chrome::*windows-install-roots* (lambda () (list root)))
+                           (chrome::*executable-lookup*
+                            (lambda (name)
+                              (when (string-equal name "msedge.exe")
+                                (make-pathname :name "msedge.exe"
+                                               :defaults (uiop:temporary-directory))))))
+        (is (equal '("chrome" "edge") (chrome::installed-browser-ids :os :windows)))
+        (is (probe-file (chrome::browser-installed-path "chrome" :os :windows)))
+        (is (chrome::browser-installed-path "edge" :os :windows) "PATH command found")))))
+
+(deftest chrome-cell-detects-running-browsers-by-os ()
+  (with-saved-globals ((chrome::*process-lister*
+                        (lambda ()
+                          (list "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser"
+                                "Google Chrome Helper"
+                                "/Applications/Vivaldi.app/Contents/MacOS/Vivaldi"
+                                "ps"))))
+    (is (equal '("brave" "vivaldi") (chrome::running-browser-ids :os :macos))))
+  (with-saved-globals ((chrome::*process-lister*
+                        (lambda () (list "chrome" "/usr/lib/microsoft-edge/msedge" "bash"))))
+    (is (equal '("chrome" "edge") (chrome::running-browser-ids :os :linux))))
+  (with-saved-globals ((chrome::*process-lister*
+                        (lambda () (list "chrome.exe" "brave.exe" "explorer.exe"))))
+    (is (equal '("chrome" "brave") (chrome::running-browser-ids :os :windows)))))
+
+(deftest chrome-cell-detects-default-browser ()
+  (flet ((handlers (json)
+           (coerce (nlk:json-value (nlk:decode-json json) :array) 'list)))
+    (is (equal "brave"
+               (chrome::default-browser-from-handlers
+                (handlers "[{\"LSHandlerURLScheme\":\"https\",\"LSHandlerRoleAll\":\"com.brave.browser\"}]"))))
+    (is (equal "edge"
+               (chrome::default-browser-from-handlers
+                (handlers "[{\"LSHandlerURLScheme\":\"http\",\"LSHandlerRoleViewer\":\"com.microsoft.edgemac\"}]"))))
+    (is (null (chrome::default-browser-from-handlers
+               (handlers "[{\"LSHandlerURLScheme\":\"https\",\"LSHandlerRoleAll\":\"com.apple.Safari\"}]")))))
+  (with-saved-globals ((chrome::*mac-handlers-reader*
+                        (lambda ()
+                          (list (nlk:json-object "LSHandlerURLScheme" "https"
+                                                 "LSHandlerRoleAll" "com.google.Chrome")))))
+    (is (equal "chrome" (chrome::default-browser-id :os :macos))))
+  (with-saved-globals ((chrome::*xdg-settings-reader* (lambda () "brave-browser.desktop")))
+    (is (equal "brave" (chrome::default-browser-id :os :linux))))
+  (is (equal "chromium" (chrome::default-browser-from-desktop-file "chromium.desktop")))
+  (is (null (chrome::default-browser-from-desktop-file "firefox.desktop"))))
+
+(deftest chrome-cell-browser-openers-by-os ()
+  (is (equal '(("open" "-a" "Brave Browser" "brave://extensions"))
+             (chrome::browser-openers "brave" :os :macos)) "mac app name without .app")
+  (is (equal '(("open" "-a" "/Applications/Brave Browser.app" "brave://extensions"))
+             (chrome::browser-openers "brave" :os :macos :resolved "/Applications/Brave Browser.app")))
+  (is (equal '(("/usr/bin/brave-browser" "brave://extensions"))
+             (chrome::browser-openers "brave" :os :linux :resolved "/usr/bin/brave-browser")))
+  (is (equal '(("cmd" "/c" "start" "" "brave.exe" "brave://extensions"))
+             (chrome::browser-openers "brave" :os :windows)))
+  (is (equal '(("cmd" "/c" "start" "" "C:/Apps/Brave/brave.exe" "brave://extensions"))
+             (chrome::browser-openers "brave" :os :windows :resolved "C:/Apps/Brave/brave.exe"))))
+
+(deftest chrome-cell-installed-openers-use-resolved-path ()
+  (when (uiop:os-macosx-p)
+    (with-temp-directory (apps "apps")
+      (ensure-directories-exist (merge-pathnames "Brave Browser.app/" apps))
+      (with-saved-globals ((chrome::*mac-app-directories* (list apps)))
+        (let ((resolved (chrome::path-string
+                         (chrome::browser-installed-path "brave" :os :macos))))
+          (is (search "Brave Browser.app" resolved))
+          (is (equal (list (list "open" "-a" resolved "brave://extensions"))
+                     (chrome::installed-browser-openers "brave")))))
+      (with-saved-globals ((chrome::*mac-app-directories*
+                            (list (merge-pathnames "empty/" apps))))
+        (is (equal '(("open" "-a" "Brave Browser" "brave://extensions"))
+                   (chrome::installed-browser-openers "brave")))))))
+
+(deftest chrome-cell-dialog-marks-installed-running-and-default (with-chrome-session (sid))
+  (with-chrome-port (port)
+    (let ((saved nil))
+      (with-saved-globals ((chrome::*config-read* (lambda (path) (declare (ignore path)) saved))
+                           (chrome::*config-write* (lambda (path value)
+                                                     (declare (ignore path))
+                                                     (setf saved value)))
+                           (chrome::*installed-browsers* (lambda () '("chrome" "brave")))
+                           (chrome::*running-browsers* (lambda () '("brave")))
+                           (chrome::*default-browser* (lambda () "brave")))
+        (with-cell-stop ((chrome-start "background" t))
+          (multiple-value-bind (text dialog) (slash-chrome "onboard" sid)
+            (is (search "Chrome is the default" text))
+            (let* ((rows (nle::json-array dialog "rows"))
+                   (details (map 'list (lambda (row) (nle::json-value row :text "detail")) rows)))
+              (is (search "chrome://extensions · installed" (nth 0 details)))
+              (is (not (search "not installed" (nth 0 details))))
+              (is (search "brave://extensions · installed, default, running" (nth 2 details)))
+              (is (search "edge://extensions · not installed" (nth 3 details)))))
+          (multiple-value-bind (text dialog) (slash-chrome "onboard edge" sid)
+            (is (search "Microsoft Edge" text))
+            (is (search "not installed" text))
+            (is (search "/chrome browser" text))
+            (is (null saved) "a browser not installed is not remembered")
+            (is dialog "and the dialog offers another choice"))
+          (let ((text (slash-chrome "onboard brave" sid)))
+            (is (equal "brave" saved))
+            (is (search "brave://extensions" text))
+            (is (search (namestring (chrome::extension-directory)) text))))))))
