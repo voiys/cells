@@ -388,6 +388,132 @@ outlives CLACK:STOP when nobody joins the handler that owns it."
     (is (null (listener-threads-for-port port)) "no listener the instant stop returns")
     (is (not (nle:await-port port :attempts 1)) "port refuses the instant stop returns")))
 
+(deftest chrome-cell-bridge-commands-target-the-chosen-browser (with-chrome-bridge (port bridge))
+  ;; Chrome and Brave poll the same bridge: each command reaches only the
+  ;; chosen browser's poller, status names both, and a chosen browser that is
+  ;; not polling refuses with what is and the fix.
+  (with-saved-globals ((chrome::*long-poll-seconds* 0.5)
+                       (chrome::*profile-quiet-seconds* 2))
+    (with-fake-extension (port (lambda (command)
+                                 (declare (ignore command))
+                                 (values t "chrome ran"))
+                          :instance "c1" :browser "chrome")
+      (with-fake-extension (port (lambda (command)
+                                   (declare (ignore command))
+                                   (values t "brave ran"))
+                            :instance "b1" :browser "brave")
+        (is (await () (eql 2 (length (chrome::live-profiles bridge)))))
+        (chrome::set-bridge-browser bridge "brave")
+        (is (equal "brave ran" (chrome::bridge-send bridge "tab.list" nil :timeout 5)))
+        (chrome::set-bridge-browser bridge "chrome")
+        (is (equal "chrome ran" (chrome::bridge-send bridge "tab.list" nil :timeout 5)))
+        (multiple-value-bind (status body) (bridge-http port :get "/status")
+          (is (eql status 200))
+          (is (equal "chrome" (nlk:json-value body :text "browser")))
+          (is (eql 2 (nlk:json-value body :integer "chromeProfiles")))
+          (let ((browsers (nlk:json-value body :array "browsers"))
+                (instances (nlk:json-value body :array "instances")))
+            (is (equal '("brave" "chrome")
+                       (map 'list (lambda (entry) (nlk:json-value entry :text "id")) browsers)))
+            (is (equal "Brave" (nlk:json-value (aref browsers 0) :text "name")))
+            (is (equal '("brave" "chrome")
+                       (map 'list (lambda (entry) (nlk:json-value entry :text "browser")) instances)))))
+        (let ((line (chrome::connection-line))
+              (text (chrome:status)))
+          (is (search "extension connected (Chrome (profile c1)); also polling: Brave (profile b1)"
+                      line))
+          (is (search "extension: connected (Chrome (profile c1)); also polling: Brave (profile b1)"
+                      text)))
+        (chrome::set-bridge-browser bridge "edge")
+        (is-present (condition (signals-error chrome:chrome-command-failed
+                                 (chrome::bridge-send bridge "tab.list" nil :timeout 5)))
+          "Edge chosen while Chrome and Brave poll: refused with the fix"
+          (is (search "Edge is not polling this bridge" (princ-to-string condition)))
+          (is (search "polling instead: Brave (profile b1), Chrome (profile c1)"
+                      (princ-to-string condition)))
+          (is (search "/chrome browser brave" (princ-to-string condition))))
+        (is (search "Edge is not polling this bridge" (chrome::connection-line)))
+        (is (search "extension: Edge is not polling this bridge" (chrome:status)))
+        (is (null bridge.queue) "a refused send queues nothing")
+        (is (zerop (hash-table-count bridge.pending)))))))
+
+(deftest chrome-cell-bridge-two-profiles-of-chosen-browser-are-refused (with-chrome-bridge (port bridge))
+  ;; Another browser polling is not a second Chrome profile: two profiles of
+  ;; the chosen browser are refused naming that browser, while a command for
+  ;; Brave still goes to Brave.
+  (with-saved-globals ((chrome::*long-poll-seconds* 0.5)
+                       (chrome::*profile-quiet-seconds* 2))
+    (with-fake-extension (port (lambda (command)
+                                 (declare (ignore command))
+                                 (values t "chrome one"))
+                          :instance "c1" :browser "chrome")
+      (with-fake-extension (port (lambda (command)
+                                   (declare (ignore command))
+                                   (values t "chrome two"))
+                            :instance "c2" :browser "chrome")
+        (with-fake-extension (port (lambda (command)
+                                     (declare (ignore command))
+                                     (values t "brave ran"))
+                              :instance "b1" :browser "brave")
+          (is (await () (eql 3 (length (chrome::live-profiles bridge)))))
+          (is-present (condition (signals-error chrome:chrome-command-failed
+                                   (chrome::bridge-send bridge "tab.list" nil :timeout 5)))
+            "two Chrome profiles poll: refused, naming Chrome's two profiles"
+            (is (search "2 Chrome profiles run 'Nodecode Chrome Connector'"
+                        (princ-to-string condition)))
+            (is (search "Chrome (profile c1), Chrome (profile c2)"
+                        (princ-to-string condition)))
+            (is (not (search "Brave" (princ-to-string condition)))))
+          (is (search "2 Chrome profiles run the extension (Chrome (profile c1), Chrome (profile c2))"
+                      (chrome::connection-line)))
+          (is (search "extension: 2 Chrome profiles run the extension" (chrome:status)))
+          (chrome::set-bridge-browser bridge "brave")
+          (is (equal "brave ran" (chrome::bridge-send bridge "tab.list" nil :timeout 5)))
+          (let ((text (chrome:status)))
+            (is (search "extension: connected (Brave (profile b1)); also polling: Chrome (profile c1), Chrome (profile c2)"
+                        text))))))))
+
+(deftest chrome-cell-bridge-chosen-browser-not-polling-is-named (with-chrome-bridge (port bridge :browser "brave"))
+  ;; A bridge started for Brave with only a Chrome poller: commands refuse at
+  ;; once, naming Chrome as what polls and /chrome browser as the fix. With no
+  ;; poller at all, the chosen browser's extension is said not polling (the
+  ;; timeout class), and another browser's poller never receives the command.
+  (with-saved-globals ((chrome::*long-poll-seconds* 0.5)
+                       (chrome::*profile-quiet-seconds* 2))
+    (is-present (condition (signals-error chrome:chrome-timeout
+                             (chrome::bridge-send bridge "tab.list" nil :timeout 0.3)))
+      "nothing polls: timeout, not a wrong-browser refusal"
+      (is (search "Brave extension is not polling" (princ-to-string condition))))
+    (with-fake-extension (port (lambda (command)
+                                 (declare (ignore command))
+                                 (values t "chrome ran"))
+                          :instance "legacy" :browser "chrome")
+      (is (await () (eql 1 (length (chrome::live-profiles bridge)))))
+      (is-present (condition (signals-error chrome:chrome-command-failed
+                               (chrome::bridge-send bridge "tab.list" nil :timeout 5)))
+        "Brave chosen, only Chrome polling"
+        (is (search "Brave is not polling this bridge" (princ-to-string condition)))
+        (is (search "polling instead: Chrome (profile legacy)" (princ-to-string condition)))
+        (is (search "/chrome browser chrome" (princ-to-string condition))))
+      (is (search "extension: Brave is not polling this bridge" (chrome:status)))
+      (is (null bridge.queue)))))
+
+(deftest chrome-cell-bridge-legacy-extension-without-browser-is-chrome (with-chrome-bridge (port bridge))
+  ;; An extension build from before the browser handshake sends only
+  ;; ?name=&instance=; the bridge records it as Chrome and drives it.
+  (with-saved-globals ((chrome::*long-poll-seconds* 0.5)
+                       (chrome::*profile-quiet-seconds* 2))
+    (with-fake-extension (port (lambda (command)
+                                 (declare (ignore command))
+                                 (values t "legacy ran"))
+                          :instance "old-instance")
+      (is (await () (eql 1 (length (chrome::live-profiles bridge)))))
+      (is (equal "chrome" (second (first (chrome::live-profiles bridge)))))
+      (is (equal "legacy ran" (chrome::bridge-send bridge "tab.list" nil :timeout 5)))
+      (let ((body (nth-value 1 (bridge-http port :get "/status"))))
+        (is (equal "chrome" (nlk:json-value (aref (nlk:json-value body :array "instances") 0)
+                                             :text "browser")))))))
+
 (deftest chrome-cell-bridge-start-latch-unwind-stops-the-acceptor ()
   ;; A Ctrl-C during START-CELLS lands inside START-BRIDGE's acceptance
   ;; latch: the cell is not yet recorded as started, so STOP-CELLS never

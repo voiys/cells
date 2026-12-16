@@ -565,17 +565,21 @@ when unreadable; tests stub this seam.")
 ;;; --- subcommands: each answers its text -----------------------------------
 
 (defun connection-line (&aux (bridge (live-bridge))
-                             (profiles (if (and bridge (not (relay-p bridge))) (profile-count bridge) 0)))
-  (let ((page (extension-page)))
+                             (profiles (if (and bridge (not (relay-p bridge))) (live-profiles bridge) '())))
+  (let* ((chosen (if bridge (preferred-browser bridge) *browser*))
+         (page (extension-page chosen))
+         (mine (profiles-of-browser profiles chosen)))
     (cond
       ((null bridge) "bridge not running")
       ((relay-p bridge) (relay-line bridge))
-      ((< 1 profiles) (profiles-line profiles))
+      ((< 1 (length mine)) (profiles-line mine))
+      ((and (zerop (length mine)) (plusp (length profiles)))
+       (wrong-browser-text chosen profiles))
       ((bridge-connected-p bridge)
-       (let ((warnings (connected-warnings)))
+       (let ((warnings (connected-warnings chosen)))
          (if warnings
              (format nil "extension connected (~{~a~^; ~})" warnings)
-             "extension connected")))
+             (connected-text profiles chosen))))
       ((foreign-polling-p bridge)
        (format nil "'~a' is polling instead; remove it at ~a and install this one from /chrome"
                (bridge-foreign-name bridge) page))
@@ -584,21 +588,29 @@ when unreadable; tests stub this seam.")
                     or install it from /chrome"
                page))
       ((poll-age-seconds bridge)
-       (format nil "extension not polling: ~a" (diagnosis-next-step (browser-diagnosis))))
+       (format nil "extension not polling: ~a" (diagnosis-next-step (browser-diagnosis chosen))))
       (t
-       (format nil "extension never polled: ~a" (diagnosis-next-step (browser-diagnosis)))))))
+       (format nil "extension never polled: ~a" (diagnosis-next-step (browser-diagnosis chosen)))))))
 
 (defun relay-line (relay)
   "CONNECTION-LINE for a process that relays through the port's owner."
   (multiple-value-bind (owner accepted) (relay-owner relay)
     (cond (accepted
-           (let ((profiles (or (and owner (nlk:json-value owner :integer "chromeProfiles")) 0)))
+           (let* ((profiles (status-profiles owner))
+                  (chosen (preferred-browser relay))
+                  (mine (profiles-of-browser profiles chosen)))
              (format nil "relayed through the process serving 127.0.0.1:~d; ~a"
                      (relay-port relay)
-                     (cond ((< 1 profiles) (profiles-line profiles))
-                           ((and owner (nlk:json-value owner :boolean "connected")) "extension connected")
+                     (cond ((< 1 (length mine)) (profiles-line mine))
+                           ((and (zerop (length mine)) (plusp (length profiles)))
+                            (wrong-browser-text chosen profiles))
+                           ((and owner (nlk:json-value owner :boolean "connected"))
+                            (let ((warnings (connected-warnings chosen)))
+                              (if warnings
+                                  (format nil "extension connected (~{~a~^; ~})" warnings)
+                                  (connected-text profiles chosen))))
                            (t (format nil "extension not polling there: ~a"
-                                      (diagnosis-next-step (browser-diagnosis))))))))
+                                      (diagnosis-next-step (browser-diagnosis chosen))))))))
           (owner (refused-secret-text relay))
           (t (format nil "127.0.0.1:~d is held by a process that is not a Chrome bridge; ~
                           this one takes it over once it is free"
@@ -684,9 +696,11 @@ when unreadable; tests stub this seam.")
          (string-downcase (string-trim " " value)))))
 
 (defun save-browser (id)
-  "Remember browser ID in the shared config and for this image."
+  "Remember browser ID in the shared config and for this image, and point
+whatever bridge runs here at it."
   (funcall *config-write* '("chrome" "browser") id)
-  (setf *browser* id))
+  (setf *browser* id)
+  (when *bridge* (set-bridge-browser *bridge* id)))
 
 (defun browser-dialog (&optional (command "/chrome onboard"))
   "The dialog of every Chromium browser, the default marked; a row picks one."
@@ -817,6 +831,7 @@ session's own eval, whether its Chrome work stays in background tabs."
             (setf *bridge* (open-bridge :version (vendored-extension-version)
                                          :name (manifest-field (shipped-extension-directory) "name")
                                          :secret (bridge-token)
+                                         :browser *browser*
                                          ;; The secret lives in that folder, so the extension loaded
                                          ;; from it is the only one that holds it rightfully.
                                          :extension-origin (unpacked-extension-origin

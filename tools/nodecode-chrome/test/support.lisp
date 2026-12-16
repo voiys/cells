@@ -46,18 +46,20 @@
                                                            +fake-origin+))
                                                (name "Nodecode Chrome Connector fake")
                                                (instance nil)
+                                               (browser nil)
                                                (secret (and chrome::*bridge*
                                                             (chrome::bridge-secret chrome::*bridge*)))
                                                &aux (stop nil))
   "A thread playing the extension: poll /next, run (HANDLER COMMAND) =>
-(values OK RESULT-OR-ERROR), post /result."
+(values OK RESULT-OR-ERROR), post /result. BROWSER rides as &browser= when
+given (an extension build before the handshake omits it)."
   ;; Returns a stop thunk that ends the loop at its next poll.
   (nlk:spawn "chrome-fake-extension"
     (loop until stop
           do (nlk:with-handlers ((error () (sleep 0.05)))
                (multiple-value-bind (status payload)
-                   (bridge-http port :get (format nil "/next?name=~a~@[&instance=~a~]"
-                                                  (quri:url-encode name) instance)
+                   (bridge-http port :get (format nil "/next?name=~a~@[&instance=~a~]~@[&browser=~a~]"
+                                                  (quri:url-encode name) instance browser)
                                 :origin origin :secret secret :timeout 40)
                  (when (and (eql status 200)
                             (equal (nlk:json-value payload :text "type") "command"))
@@ -83,9 +85,10 @@
      (let ((,session-var (ensure-durable-session "s-chrome")))
        ,@body)))
 
-(defmacro with-chrome-bridge ((port-var bridge-var &key (version "0.15.46")) &body body)
+(defmacro with-chrome-bridge ((port-var bridge-var &key (version "0.15.46")
+                                             (browser "chrome")) &body body)
   "Start a real bridge on an ephemeral port, bound as CHROME::*BRIDGE* too
-so SEND finds it; stop it on unwind."
+so SEND finds it, preferring BROWSER; stop it on unwind."
   `(let ((,port-var (temp-gateway-port))
          (,bridge-var nil))
      (declare (ignorable ,port-var ,bridge-var))
@@ -98,6 +101,7 @@ so SEND finds it; stop it on unwind."
                            (lambda (id) (declare (ignore id)) nil)))
        (nlk:with-cleanup ((when ,bridge-var (chrome::stop-bridge ,bridge-var))
                           (setf chrome::*bridge* nil))
-         (setf ,bridge-var (chrome::start-bridge :port ,port-var :version ,version)
+         (setf ,bridge-var (chrome::start-bridge :port ,port-var :version ,version
+                                                 :browser ,browser)
                chrome::*bridge* ,bridge-var)
          ,@body))))

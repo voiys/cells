@@ -34,6 +34,10 @@ with these changes, and no others:
   and secret, and the host refuses commands while more than one polls
   rather than hand each to whichever poll takes it (cells#203). Upstream's
   host cannot tell them apart.
+- The poll and each result also carry ?browser=, the browser family detected
+  from navigator.brave and navigator.userAgent (chrome, brave, edge, vivaldi,
+  arc, else chromium). The host records it per profile and sends commands only
+  to pollers of the chosen browser; an older build without it counts as Chrome.
 - The snapshot also lists elements whose role is option, radio, switch,
   combobox, menuitemcheckbox, menuitemradio or treeitem. A custom listbox's
   options (Angular Material's mat-option, in an overlay, with no tabindex)

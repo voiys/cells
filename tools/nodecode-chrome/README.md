@@ -56,10 +56,21 @@ older version, with one next step and the chosen browser's extensions page.
 Unreadable profile files fall back to the bridge poll state and the folder to
 load.
 
-Load the extension in one Chrome profile. Every profile that loads the folder
-shares its name and secret, so the bridge cannot tell which browser a command
-or a tab id is for: while two poll, every command is refused with the fix, and
-**Status** says so.
+The extension reports its browser family on every poll (`?browser=`: chrome,
+brave, edge, vivaldi, arc, or chromium; a build from before the handshake
+counts as Chrome) and the bridge records it per profile (`?instance=`).
+Commands go only to pollers of the chosen browser (`chrome.browser`); pollers
+of other browsers wait while a command for the chosen browser is queued. If
+the chosen browser is not polling but another one is, commands refuse at
+once, naming what is polling and suggesting `/chrome browser <id>`, and
+**Status** says the same. Several Chromium browsers can therefore keep the
+extension loaded at once; `/chrome browser` re-points the running bridge.
+
+Within the chosen browser, load the extension in one profile. Profiles of that
+browser share its name and secret, so the bridge cannot tell which profile a
+command or a tab id is for: while two profiles of the chosen browser poll,
+every command is refused with the fix, and **Status** names both. Profiles of
+other browsers are not counted against it.
 
 ```jsonc
 "chrome": {"enabled": true, "browser": "chrome", "background": true,
@@ -67,7 +78,7 @@ or a tab id is for: while two poll, every command is refused with the fix, and
 ```
 
 `browser` is one of `chrome` (default), `chromium`, `brave`, `edge`, `vivaldi`
-or `arc`.
+or `arc`; it is the browser family commands target.
 
 ## Threat model
 
@@ -85,6 +96,14 @@ defend you against your own account.
 
 An extension loaded before the secret existed hears the newer version on its
 next poll and reloads itself. **Status** in `/chrome` names one that still polls
-without the secret; reload it at the chosen browser's extensions page.
+without the secret; reload it at the chosen browser's extensions page. An
+ extension built before the browser handshake polls without `?browser=` and is
+treated as Chrome, so the single-browser setup keeps working.
+
+Another process's command relayed through the owner (`POST /command`) carries
+its own preferred browser id in the body, so the owner targets that browser
+for the relayed command even when its own `chrome.browser` differs. The owner's
+`/status` still reports the owner's setting; the relaying process's status line
+shows its own.
 
 Tests: `just chrome-check` in nodecode.

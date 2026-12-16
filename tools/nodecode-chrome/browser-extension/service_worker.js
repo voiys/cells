@@ -1,5 +1,18 @@
 const BRIDGE_URL = "http://127.0.0.1:17318";
 const CLIENT_NAME = `Nodecode Chrome Connector ${chrome.runtime.id}`;
+// Which browser family this extension runs in, sent as ?browser= so a bridge shared
+// by several Chromium browsers (Chrome, Brave, Edge, Vivaldi, Arc) can target one.
+const BRIDGE_BROWSER = detectBrowserFamily();
+function detectBrowserFamily() {
+  const ua = navigator.userAgent || "";
+  if (navigator.brave) return "brave";
+  if (ua.includes("Edg/")) return "edge";
+  if (ua.includes("Vivaldi/")) return "vivaldi";
+  if (ua.includes("Arc/")) return "arc";
+  if (ua.includes("Chromium/")) return "chromium";
+  if (ua.includes("Chrome/")) return "chrome";
+  return "chromium";
+}
 const POLL_ERROR_BACKOFF_MS = 2000;
 const DEFAULT_GROUP_COLOR = "blue";
 const PI_GROUP_RE = /^Nodecode\b/i;
@@ -1275,7 +1288,7 @@ async function bridgeHeaders(extra = {}) {
   return bridgeSecret ? { ...extra, authorization: `Bearer ${bridgeSecret}` } : extra;
 }
 
-// This Chrome profile's id for the bridge, kept in storage: two profiles that
+// This browser profile's id for the bridge, kept in storage: two profiles that
 // load the extension share its name and secret, and only this tells them apart.
 let bridgeInstance = null;
 
@@ -1297,7 +1310,7 @@ async function pollLoop() {
   try {
     while (true) {
       const instance = encodeURIComponent(await bridgeInstanceId());
-      const response = await fetch(`${BRIDGE_URL}/next?name=${encodeURIComponent(CLIENT_NAME)}&instance=${instance}`, {
+      const response = await fetch(`${BRIDGE_URL}/next?name=${encodeURIComponent(CLIENT_NAME)}&instance=${instance}&browser=${encodeURIComponent(BRIDGE_BROWSER)}`, {
         cache: "no-store",
         headers: await bridgeHeaders(),
       });
@@ -1339,7 +1352,7 @@ async function handleCommand(command) {
 }
 
 async function postResult(result) {
-  const response = await fetch(`${BRIDGE_URL}/result?instance=${encodeURIComponent(await bridgeInstanceId())}`, {
+  const response = await fetch(`${BRIDGE_URL}/result?instance=${encodeURIComponent(await bridgeInstanceId())}&browser=${encodeURIComponent(BRIDGE_BROWSER)}`, {
     method: "POST",
     headers: await bridgeHeaders({ "content-type": "application/json" }),
     body: JSON.stringify(result),

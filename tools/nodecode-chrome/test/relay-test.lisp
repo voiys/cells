@@ -24,19 +24,20 @@ bound, else a fresh one), playing the process that serves it."
        (nlk:with-cleanup ((chrome::stop-bridge ,owner-var))
          ,@body))))
 
-(defmacro with-relay ((relay-var port secret) &body body)
+(defmacro with-relay ((relay-var port secret &key (browser "chrome")) &body body)
   "BODY with RELAY-VAR the second process's OPEN-BRIDGE on PORT, as
-*BRIDGE*; closed on unwind."
+*BRIDGE*, preferring BROWSER; closed on unwind."
   `(with-saved-globals (chrome::*bridge*)
-     (let ((,relay-var (chrome::open-bridge :port ,port :secret ,secret :version "0.15.51.6")))
+     (let ((,relay-var (chrome::open-bridge :port ,port :secret ,secret :version "0.15.51.6"
+                                            :browser ,browser)))
        (nlk:with-cleanup ((chrome::stop-bridge ,relay-var) (chrome::close-bridge))
          (setf chrome::*bridge* ,relay-var)
          ,@body))))
 
-(defun owner-extension (port owner handler &key instance)
+(defun owner-extension (port owner handler &key instance browser)
   "START-FAKE-EXTENSION polling OWNER on PORT with OWNER's secret."
   (start-fake-extension port handler :secret (chrome::bridge-secret owner)
-                        :origin +fake-origin+ :instance instance))
+                        :origin +fake-origin+ :instance instance :browser browser))
 
 (deftest chrome-cell-relay-two-profiles-are-refused-and-reported ()
   (with-saved-globals ((chrome::*long-poll-seconds* 0.5)
@@ -173,6 +174,88 @@ bound, else a fresh one), playing the process that serves it."
                                                   :text "action")))
             (is (chrome::bridge-p chrome::*bridge*))
             (is (eql port (chrome::bridge-port chrome::*bridge*)))))))))
+
+(deftest chrome-cell-relay-targets-the-chosen-browser ()
+  ;; The relay's preferred browser rides in POST /command and decides which of
+  ;; the owner's pollers runs the command, even when the owner's own setting
+  ;; differs; status on the relaying side names the browsers too.
+  (with-saved-globals ((chrome::*long-poll-seconds* 0.5)
+                       (chrome::*profile-quiet-seconds* 2))
+    (let ((port nil))
+      (with-owner (port owner)
+        (with-relay (relay port (chrome::bridge-secret owner) :browser "brave")
+          (with-cell-stop ((owner-extension port owner (lambda (command)
+                                                        (declare (ignore command))
+                                                        (values t "chrome ran"))
+                                         :instance "c1" :browser "chrome"))
+            (with-cell-stop ((owner-extension port owner (lambda (command)
+                                                          (declare (ignore command))
+                                                          (values t "brave ran"))
+                                           :instance "b1" :browser "brave"))
+              (is (await () (eql 2 (chrome::profile-count owner))))
+              (is (equal "brave ran" (chrome::bridge-send relay "tab.list" nil :timeout 5)))
+              (let ((text (chrome:status))
+                    (line (chrome::connection-line)))
+                (is (search "browser Brave" text))
+                (is (search "extension: connected (Brave (profile b1)); also polling: Chrome (profile c1)"
+                            text))
+                (is (search "extension connected (Brave (profile b1)); also polling: Chrome (profile c1)"
+                            line)))
+              (chrome::set-bridge-browser relay "chrome")
+              (is (equal "chrome ran" (chrome::bridge-send relay "tab.list" nil :timeout 5)))
+              (chrome::set-bridge-browser relay "edge")
+              (is-present (condition (signals-error chrome:chrome-command-failed
+                                       (chrome::bridge-send relay "tab.list" nil :timeout 5)))
+                "Edge chosen on the relay while the owner has Chrome and Brave pollers"
+                (is (search "Edge is not polling this bridge" (princ-to-string condition)))
+                (is (search "polling instead: Brave (profile b1), Chrome (profile c1)"
+                            (princ-to-string condition)))
+                (is (search "/chrome browser brave" (princ-to-string condition))))
+              (is (search "Edge is not polling this bridge" (chrome::connection-line)))
+              (is (null (chrome::bridge-queue owner)) "a refused relayed send queues nothing"))))))))
+
+(deftest chrome-cell-relay-two-profiles-of-chosen-browser-are-refused ()
+  ;; Two Brave profiles relayed to an owner that also sees Chrome: Brave's
+  ;; profiles are refused, and the relay's error names both Brave profiles.
+  (with-saved-globals ((chrome::*long-poll-seconds* 0.5)
+                       (chrome::*profile-quiet-seconds* 2))
+    (let ((port nil))
+      (with-owner (port owner)
+        (with-relay (relay port (chrome::bridge-secret owner) :browser "brave")
+          (with-cell-stop ((owner-extension port owner #'echo-handler :instance "b1" :browser "brave"))
+            (with-cell-stop ((owner-extension port owner #'echo-handler :instance "b2" :browser "brave"))
+              (with-cell-stop ((owner-extension port owner #'echo-handler :instance "c1" :browser "chrome"))
+                (is (await () (eql 3 (chrome::profile-count owner))))
+                (is-present (condition (signals-error chrome:chrome-command-failed
+                                         (chrome::bridge-send relay "tab.list" nil :timeout 5)))
+                  "two Brave profiles relayed: refused naming Brave's profiles"
+                  (is (search "2 Brave profiles run 'Nodecode Chrome Connector'"
+                              (princ-to-string condition)))
+                  (is (search "Brave (profile b1), Brave (profile b2)"
+                              (princ-to-string condition))))
+                (is (search "2 Brave profiles run the extension" (chrome::connection-line)))
+                (is (search "extension: 2 Brave profiles run the extension" (chrome:status)))))))))))
+
+(deftest chrome-cell-relay-carries-its-browser-on-takeover ()
+  ;; When the owner exits, the relay becomes the bridge with its preferred
+  ;; browser already set, so its next command targets the same browser.
+  (with-saved-globals ((chrome::*reclaim-seconds* 0.1)
+                       (chrome::*long-poll-seconds* 0.5)
+                       (chrome::*profile-quiet-seconds* 2))
+    (let ((port nil)
+          (secret (chrome::make-bridge-secret)))
+      (with-owner (port owner :secret secret)
+        (with-relay (relay port secret :browser "brave")
+          (chrome::stop-bridge owner)
+          (is (await (:timeout 5) (chrome::bridge-p chrome::*bridge*)))
+          (is (equal "brave" (chrome::bridge-browser chrome::*bridge*)))
+          (with-cell-stop ((start-fake-extension port (lambda (command)
+                                                        (declare (ignore command))
+                                                        (values t "brave ran"))
+                                           :secret secret :origin +fake-origin+
+                                           :instance "b1" :browser "brave"))
+            (is (equal "brave ran" (chrome::bridge-send chrome::*bridge* "tab.list" nil
+                                                        :timeout 10)))))))))
 
 (deftest chrome-cell-a-second-process-starts-and-relays (with-chrome-port (port))
   ;; nodecode#169: a port another process of this home serves is no refusal.

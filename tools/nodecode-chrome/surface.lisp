@@ -272,38 +272,57 @@ real input layer. :snapshot t returns a fresh snapshot after the click."
            (accepted
             (let* ((seen (and owner (nlk:json-value owner :number "lastSeenAt")))
                    (age (and seen (- (get-universal-time) seen)))
-                   (profiles (or (and owner (nlk:json-value owner :integer "chromeProfiles")) 0)))
+                   (profiles (status-profiles owner))
+                   (ours (profiles-of-browser profiles (preferred-browser bridge))))
               (format out "bridge: ~a, served by another process; this one relays to it ~
-                           (advertising extension ~a)~%extension: ~a~%"
+                           (advertising extension ~a; browser ~a)~%extension: ~a~%"
                       (bridge-url bridge) (or (and owner (nlk:json-value owner :text "version")) "?")
-                      (cond ((< 1 profiles) (profiles-line profiles))
-                            ((null age)
-                             (format nil "never polled: ~a"
-                                     (diagnosis-next-step (browser-diagnosis))))
-                            ((nlk:json-value owner :boolean "connected")
-                             (let ((warnings (connected-warnings)))
-                               (format nil "connected (~a, last poll ~ds ago)~@[; ~{~a~^; ~}~]"
-                                       (or (nlk:json-value owner :text "clientName") "unnamed") age
-                                       warnings)))
-                            (t (format nil "not polling (last seen ~ds ago): ~a" age
-                                       (diagnosis-next-step (browser-diagnosis))))))))
+                      (browser-label (preferred-browser bridge))
+                      (let ((chosen (preferred-browser bridge))
+                            (mine (profiles-of-browser profiles (preferred-browser bridge))))
+                        (cond ((< 1 (length mine)) (profiles-line mine))
+                              ((and (zerop (length mine)) (plusp (length profiles)))
+                               (wrong-browser-text chosen profiles))
+                              ((null age)
+                               (format nil "never polled: ~a"
+                                       (diagnosis-next-step (browser-diagnosis chosen))))
+                              ((nlk:json-value owner :boolean "connected")
+                               (let ((warnings (connected-warnings chosen)))
+                                 (if warnings
+                                     (format nil "connected (~a, last poll ~ds ago)~@[; ~{~a~^; ~}~]"
+                                             (or (nlk:json-value owner :text "clientName") "unnamed")
+                                             (or age 0) warnings)
+                                     (status-connected-text profiles chosen
+                                                            (nlk:json-value owner :text "clientName")
+                                                            age))))
+                              (t (format nil "not polling (last seen ~ds ago): ~a" age
+                                         (diagnosis-next-step (browser-diagnosis chosen)))))))))
            (owner (format out "bridge: ~a~%" (refused-secret-text bridge)))
            (t (format out "bridge: ~a is held by a process that is not a Chrome bridge~%"
                       (bridge-url bridge))))))
       (t
-       (let ((age (poll-age-seconds bridge))
-             (profiles (profile-count bridge)))
-         (format out "bridge: ~a (advertising extension ~a)~%extension: ~a~%"
+       (let* ((age (poll-age-seconds bridge))
+              (profiles (live-profiles bridge))
+              (ours (profiles-of-browser profiles (preferred-browser bridge))))
+         (format out "bridge: ~a (advertising extension ~a; browser ~a)~%extension: ~a~%"
                  (bridge-url bridge) (bridge-version bridge)
-                 (cond ((< 1 profiles) (profiles-line profiles))
-                       ((null age)
-                        (format nil "never polled: ~a"
-                                (diagnosis-next-step (browser-diagnosis))))
-                       ((bridge-connected-p bridge)
-                        (let ((warnings (connected-warnings)))
-                          (format nil "connected (~a, last poll ~ds ago)~@[; ~{~a~^; ~}~]"
-                                  (or (bridge-client-name bridge) "unnamed") age warnings)))
-                       (t (format nil "not polling (last seen ~ds ago): ~a" age
-                                  (diagnosis-next-step (browser-diagnosis)))))))))
+                 (browser-label (preferred-browser bridge))
+                 (let ((chosen (preferred-browser bridge)))
+                   (cond ((< 1 (length ours)) (profiles-line ours))
+                         ((and (zerop (length ours)) (plusp (length profiles)))
+                          (wrong-browser-text chosen profiles))
+                         ((null age)
+                          (format nil "never polled: ~a"
+                                  (diagnosis-next-step (browser-diagnosis chosen))))
+                         ((bridge-connected-p bridge)
+                          (let ((warnings (connected-warnings chosen)))
+                            (if warnings
+                                (format nil "connected (~a, last poll ~ds ago)~@[; ~{~a~^; ~}~]"
+                                        (or (bridge-client-name bridge) "unnamed")
+                                        (or age 0) warnings)
+                                (status-connected-text profiles chosen
+                                                       (bridge-client-name bridge) age))))
+                         (t (format nil "not polling (last seen ~ds ago): ~a" age
+                                    (diagnosis-next-step (browser-diagnosis chosen))))))))))
     (format out "session ~a: background ~:[off~;on~]"
             (or session-id "none bound") (session-background session-id))))

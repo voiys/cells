@@ -41,8 +41,8 @@ settings and the registry restored on unwind."
   (:help :chrome)
   (:running (is chrome::*bridge* "the bridge is the one live bridge")
             (is-values (status body) (bridge-http port :get "/status")
-              (status eql 200) ((nlk:json-value body :text "version") "0.15.51.6"))
-            (is (equal "0.15.51.6" (chrome::vendored-extension-version)))
+              (status eql 200) ((nlk:json-value body :text "version") "0.15.51.7"))
+            (is (equal "0.15.51.7" (chrome::vendored-extension-version)))
             ;; cells#14: the bridge holds the connector's secret, kept 0600 in the folder
             ;; Chrome loads, and pins the extension loaded from there.
             (is (equal (chrome::bridge-token) (chrome::bridge-secret chrome::*bridge*)))
@@ -127,7 +127,7 @@ settings and the registry restored on unwind."
                                                                      "webdriver" :false))))))
           (let ((text (slash-chrome "doctor" sid)))
             (is (search "extension 0.15.40 ok, evaluate ok, probe ok (example.com)" text))
-            (is (search "differs from vendored 0.15.51.6" text))))
+            (is (search "differs from vendored 0.15.51.7" text))))
         (setf sent (reverse sent))
         (is (equal '("tab.version" "page.navigate" "page.evaluate" "page.probe" "automation.cleanup")
                    (mapcar #'first sent)))
@@ -168,6 +168,18 @@ settings and the registry restored on unwind."
           (t (is (equal '(("brave-browser" "brave://extensions")
                           ("brave" "brave://extensions"))
                         openers))))))
+
+(deftest chrome-cell-browser-choice-targets-the-bridge (with-chrome-session (sid))
+  ;; chrome.browser is the browser the bridge starts with, and /chrome browser
+  ;; re-points the running bridge (or relay) without a restart.
+  (with-chrome-port (port)
+    (with-cell-stop ((chrome-start "browser" "brave"))
+      (is (equal "brave" (chrome::preferred-browser chrome::*bridge*)))
+      (let ((body (nth-value 1 (bridge-http port :get "/status"))))
+        (is (equal "brave" (nlk:json-value body :text "browser"))))
+      (is (search "Chrome browser: Microsoft Edge" (slash-chrome "browser edge" sid)))
+      (is (equal "edge" (chrome::preferred-browser chrome::*bridge*)))
+      (is (equal "edge" (nlk:json-value (nth-value 1 (bridge-http port :get "/status")) :text "browser"))))))
 
 (deftest chrome-cell-onboard-asks-for-the-browser-first-time (with-chrome-session (sid))
   (with-chrome-port (port)
@@ -244,6 +256,7 @@ settings and the registry restored on unwind."
                        (chrome::*browser-running-p* (lambda (id) (declare (ignore id)) running))
                        (chrome::*extension-profile-status* (profile-status-stub profiles))
                        (chrome::*doctor-timeout-seconds* 0.1))
+    (when chrome::*bridge* (chrome::set-bridge-browser chrome::*bridge* browser))
     (values (chrome::connection-line)
             (slash-chrome "status" sid)
             (slash-chrome "doctor" sid))))
@@ -389,7 +402,7 @@ settings and the registry restored on unwind."
             (diagnosis-texts sid :browser "chromium"
                              :profiles '(("chromium" . (:state :enabled :version "0.15.40"
                                                                  :profile "Default"))))
-          (is (search "extension 0.15.40 differs from vendored 0.15.51.6 in Chromium" line))
+          (is (search "extension 0.15.40 differs from vendored 0.15.51.7 in Chromium" line))
           (is (search "chrome://extensions" line))
           (is (not (search "extension connected" line)))
           (is (search "0.15.40" status))
@@ -418,6 +431,7 @@ settings and the registry restored on unwind."
                              (chrome::*extension-profile-status*
                               (profile-status-stub '(("chrome" . (:state :missing))
                                                      ("brave" . (:state :enabled))))))
+          (chrome::set-bridge-browser chrome::*bridge* "chrome")
           (let ((line (chrome::connection-line))
                 (status (chrome:status :session-id sid)))
             (is (search "extension connected (the extension is loaded in Brave, not Google Chrome" line))
@@ -429,14 +443,16 @@ settings and the registry restored on unwind."
                               (profile-status-stub '(("chromium" . (:state :enabled
                                                                      :version "0.15.40"
                                                                      :profile "Default"))))))
+          (chrome::set-bridge-browser chrome::*bridge* "chromium")
           (let ((line (chrome::connection-line))
                 (status (chrome:status :session-id sid)))
-            (is (search "extension connected (extension 0.15.40 differs from vendored 0.15.51.6: reload it at chrome://extensions" line))
+            (is (search "extension connected (extension 0.15.40 differs from vendored 0.15.51.7: reload it at chrome://extensions" line))
             (is (search "0.15.40" status))
             (is (not (search "never polled" status)))))))))
 
 (deftest chrome-cell-doctor-and-refusals-use-chosen-page (with-chrome-bridge (port bridge))
   (with-saved-globals ((chrome::*browser* "brave"))
+    (chrome::set-bridge-browser bridge "brave")
     ;; Doctor's version warning names the chosen browser's extensions page.
     (let ((report (chrome::doctor-report bridge
                                          (nlk:json-object "extensionVersion" "0.15.40")
@@ -446,8 +462,10 @@ settings and the registry restored on unwind."
       (is (search "brave://extensions" report))
       (is (not (search "chrome://extensions" report))))
     ;; Two-profile and foreign-poll refusals use the same page.
-    (is (search "brave://extensions" (chrome::two-profiles-text bridge 2)))
-    (is (search "brave://extensions" (chrome::profiles-line 2)))
+    (is (search "brave://extensions"
+                (chrome::two-profiles-text "brave" '(("i" "brave" 0)) "Nodecode Chrome Connector")))
+    (is (search "brave://extensions"
+                (chrome::profiles-line '(("i" "brave" 0) ("j" "brave" 0)))))
     (setf (chrome::bridge-foreign-seen bridge) (get-universal-time)
           (chrome::bridge-foreign-name bridge) "Pi Chrome Connector")
     (is (search "remove it at brave://extensions" (chrome::connection-line)))
