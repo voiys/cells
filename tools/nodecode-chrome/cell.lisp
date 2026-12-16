@@ -70,14 +70,29 @@ Rules:
 7. Native file pickers, permission prompts and other browser chrome cannot be driven."
   "What (help :chrome) answers while the cell runs.")
 
-(defparameter *chrome-openers*
+(defparameter *chromium-browsers*
+  '(("Google Chrome" "chrome://extensions" "Google Chrome" ("google-chrome-stable" "google-chrome"))
+    ("Chromium" "chrome://extensions" "Chromium" ("chromium" "chromium-browser"))
+    ("Brave" "brave://extensions" "Brave Browser" ("brave-browser" "brave"))
+    ("Microsoft Edge" "edge://extensions" "Microsoft Edge" ("microsoft-edge-stable" "microsoft-edge"))
+    ("Vivaldi" "vivaldi://extensions" "Vivaldi" ("vivaldi-stable" "vivaldi"))
+    ("Arc" "arc://extensions" "Arc" nil))
+  "Chromium-based browsers /chrome onboard knows: name, extensions page, macOS app
+name, and Linux executables. The extension speaks the same chrome.* APIs and
+chrome-extension:// origin in all of them.")
+
+(defun chromium-openers ()
+  "The commands /chrome onboard tries, in order, to show the extensions page of
+an installed Chromium browser."
   (cond ((uiop:os-macosx-p)
-         '(("open" "-a" "Google Chrome" "chrome://extensions")
-           ("open" "-a" "Chromium" "chrome://extensions")))
+         (loop for (name page app) in *chromium-browsers*
+               when app collect (list "open" "-a" app page)))
         ((uiop:os-windows-p) '())
-        (t (loop for exe in '("google-chrome-stable" "google-chrome" "chromium" "chromium-browser")
-                 collect (list exe "chrome://extensions"))))
-  "The commands /chrome onboard tries, in order, to show chrome://extensions.")
+        (t (loop for (name page app exes) in *chromium-browsers*
+                 append (loop for exe in exes collect (list exe page))))))
+
+(defparameter *chrome-openers* (chromium-openers)
+  "The commands /chrome onboard tries, in order, to show the browser's extensions page.")
 
 (defparameter *folder-revealer* (and (uiop:os-macosx-p) '("open" "-R"))
   "The command /chrome onboard prefixes to the extension folder to show it in
@@ -169,8 +184,8 @@ posting to /command sends it as `Authorization: Bearer <secret>'."
           secret))))
 
 (defun open-extensions-page ()
-  "Show chrome://extensions with the first *CHROME-OPENERS* command that
-works: one still running after a second is a browser it started, reaped
+  "Show the browser's extensions page with the first *CHROME-OPENERS* command
+that works: one still running after a second is a browser it started, reaped
 when that exits; one that exited 0 handed the page to a running browser."
   (dolist (argv *chrome-openers*)
     (nlk:bind (((pid _ _ process)

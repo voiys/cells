@@ -146,3 +146,12 @@ settings and the registry restored on unwind."
     (chrome::install-extension)
     (is (equal (chrome::vendored-extension-version) (chrome::manifest-field folder "version")))
     (is (not (search "// local mark" (uiop:read-file-string worker))))))
+
+(deftest chrome-cell-onboard-knows-the-chromium-browsers ()
+  (dolist (name '("Chromium" "Brave" "Microsoft Edge" "Vivaldi" "Arc"))
+    (is (member name chrome::*chromium-browsers* :key #'first :test #'equal)))
+  (let ((openers (chrome::chromium-openers)))
+    #+darwin (is (member '("open" "-a" "Brave Browser" "brave://extensions")
+                         openers :test #'equal))
+    #-darwin (is (member '("brave-browser" "brave://extensions")
+                         openers :test #'equal))))

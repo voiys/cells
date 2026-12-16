@@ -31,6 +31,11 @@ home's `~/.nodecode/chrome-extension/` for every home on the machine, so any
 profile speaks the same secret. `(chrome:status)` and any command say who
 serves the port.
 
+Any Chromium-based browser works with the same folder and bridge: Chromium,
+Brave, Microsoft Edge, Vivaldi and Arc load unpacked extensions and expose the
+same `chrome.*` APIs, and `/chrome onboard` tries each one's extensions page
+(`chrome://`, `brave://`, `edge://`, `vivaldi://`, `arc://extensions`).
+
 Load the extension in one Chrome profile. Every profile that loads the folder
 shares its name and secret, so the bridge cannot tell which browser a command
 or a tab id is for: while two poll, every command is refused with the fix, and
