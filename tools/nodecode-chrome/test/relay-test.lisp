@@ -13,10 +13,16 @@
 (defmacro with-owner ((port-var owner-var &key (secret '(chrome::make-bridge-secret))) &body body)
   "BODY with OWNER-VAR a bridge on an ephemeral port, PORT-VAR (the one
 bound, else a fresh one), playing the process that serves it."
-  `(let* ((,port-var (or ,port-var (temp-gateway-port)))
-          (,owner-var (chrome::start-bridge :port ,port-var :version "0.15.51.6" :secret ,secret)))
-     (nlk:with-cleanup ((chrome::stop-bridge ,owner-var))
-       ,@body)))
+  `(with-saved-globals ((chrome::*browser-installed-p*
+                         (lambda (id) (declare (ignore id)) t))
+                        (chrome::*browser-running-p*
+                         (lambda (id) (declare (ignore id)) t))
+                        (chrome::*extension-profile-status*
+                         (lambda (id) (declare (ignore id)) nil)))
+     (let* ((,port-var (or ,port-var (temp-gateway-port)))
+            (,owner-var (chrome::start-bridge :port ,port-var :version "0.15.51.6" :secret ,secret)))
+       (nlk:with-cleanup ((chrome::stop-bridge ,owner-var))
+         ,@body))))
 
 (defmacro with-relay ((relay-var port secret) &body body)
   "BODY with RELAY-VAR the second process's OPEN-BRIDGE on PORT, as

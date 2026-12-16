@@ -24,11 +24,10 @@ settings and the registry restored on unwind."
                           (chrome::*config-read* (lambda (path) (declare (ignore path)) "chrome"))
                           (chrome::*config-write* (lambda (path value) (declare (ignore path value)) nil))
                           (chrome::*folder-revealer* nil)
-                          ;; Detection seams answer nothing installed here, so the
-                          ;; registry stays whole whatever the host has.
-                          (chrome::*installed-browsers* (lambda () nil))
-                          (chrome::*running-browsers* (lambda () nil))
-                          (chrome::*default-browser* (lambda () nil)))
+                          (chrome::*browser-installed-p* (lambda (id) (declare (ignore id)) t))
+                          (chrome::*browser-running-p* (lambda (id) (declare (ignore id)) t))
+                          (chrome::*extension-profile-status*
+                           (lambda (id) (declare (ignore id)) nil)))
        ,@body)))
 
 (defun slash-chrome (args session-id)
@@ -165,8 +164,7 @@ settings and the registry restored on unwind."
     (cond ((uiop:os-macosx-p)
            (is (equal '(("open" "-a" "Brave Browser" "brave://extensions")) openers)))
           ((uiop:os-windows-p)
-           (is (equal '(("cmd" "/c" "start" "" "brave.exe" "brave://extensions"))
-                      openers)))
+           (is (null openers)))
           (t (is (equal '(("brave-browser" "brave://extensions")
                           ("brave" "brave://extensions"))
                         openers))))))
@@ -213,125 +211,249 @@ settings and the registry restored on unwind."
           (is (equal "edge" saved))
           (is (search "not a browser it knows" (slash-chrome "onboard netscape" sid))))))))
 
-(deftest chrome-cell-detects-installed-browsers-by-os ()
-  ;; macOS: app bundles under the bound folders.
-  (with-temp-directory (apps "apps")
-    (ensure-directories-exist (merge-pathnames "Brave Browser.app/" apps))
-    (ensure-directories-exist (merge-pathnames "Google Chrome.app/" apps))
-    (with-saved-globals ((chrome::*mac-app-directories* (list apps)))
-      (is (equal '("chrome" "brave") (chrome::installed-browser-ids :os :macos)))
-      (is (chrome::browser-installed-path "chrome" :os :macos))
-      (is (null (chrome::browser-installed-path "edge" :os :macos)))))
-  ;; Linux: executables on PATH.
-  (with-saved-globals ((chrome::*executable-lookup*
-                        (lambda (name)
-                          (when (member name '("chromium" "vivaldi-stable") :test #'string=)
-                            (make-pathname :name name :defaults (uiop:temporary-directory))))))
-    (is (equal '("chromium" "vivaldi") (chrome::installed-browser-ids :os :linux))))
-  ;; Windows: standard install path first, then command names on PATH.
-  (with-temp-directory (root "win")
-    (let ((exe (chrome::path-under root '("Google" "Chrome" "Application" "chrome.exe"))))
-      (ensure-directories-exist exe)
-      (with-open-file (out exe :direction :output) (write-string "" out))
-      (with-saved-globals ((chrome::*windows-install-roots* (lambda () (list root)))
-                           (chrome::*executable-lookup*
-                            (lambda (name)
-                              (when (string-equal name "msedge.exe")
-                                (make-pathname :name "msedge.exe"
-                                               :defaults (uiop:temporary-directory))))))
-        (is (equal '("chrome" "edge") (chrome::installed-browser-ids :os :windows)))
-        (is (probe-file (chrome::browser-installed-path "chrome" :os :windows)))
-        (is (chrome::browser-installed-path "edge" :os :windows) "PATH command found")))))
+;;; --- feature 2: precise status/doctor diagnosis -----------------------------
 
-(deftest chrome-cell-detects-running-browsers-by-os ()
-  (with-saved-globals ((chrome::*process-lister*
-                        (lambda ()
-                          (list "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser"
-                                "Google Chrome Helper"
-                                "/Applications/Vivaldi.app/Contents/MacOS/Vivaldi"
-                                "ps"))))
-    (is (equal '("brave" "vivaldi") (chrome::running-browser-ids :os :macos))))
-  (with-saved-globals ((chrome::*process-lister*
-                        (lambda () (list "chrome" "/usr/lib/microsoft-edge/msedge" "bash"))))
-    (is (equal '("chrome" "edge") (chrome::running-browser-ids :os :linux))))
-  (with-saved-globals ((chrome::*process-lister*
-                        (lambda () (list "chrome.exe" "brave.exe" "explorer.exe"))))
-    (is (equal '("chrome" "brave") (chrome::running-browser-ids :os :windows)))))
+(defun write-json-test-file (path object)
+  (ensure-directories-exist path)
+  (with-open-file (out path :direction :output :if-exists :supersede
+                            :external-format :utf-8)
+    (write-string (nlk:encode-json-object object) out)))
 
-(deftest chrome-cell-detects-default-browser ()
-  (flet ((handlers (json)
-           (coerce (nlk:json-value (nlk:decode-json json) :array) 'list)))
-    (is (equal "brave"
-               (chrome::default-browser-from-handlers
-                (handlers "[{\"LSHandlerURLScheme\":\"https\",\"LSHandlerRoleAll\":\"com.brave.browser\"}]"))))
-    (is (equal "edge"
-               (chrome::default-browser-from-handlers
-                (handlers "[{\"LSHandlerURLScheme\":\"http\",\"LSHandlerRoleViewer\":\"com.microsoft.edgemac\"}]"))))
-    (is (null (chrome::default-browser-from-handlers
-               (handlers "[{\"LSHandlerURLScheme\":\"https\",\"LSHandlerRoleAll\":\"com.apple.Safari\"}]")))))
-  (with-saved-globals ((chrome::*mac-handlers-reader*
-                        (lambda ()
-                          (list (nlk:json-object "LSHandlerURLScheme" "https"
-                                                 "LSHandlerRoleAll" "com.google.Chrome")))))
-    (is (equal "chrome" (chrome::default-browser-id :os :macos))))
-  (with-saved-globals ((chrome::*xdg-settings-reader* (lambda () "brave-browser.desktop")))
-    (is (equal "brave" (chrome::default-browser-id :os :linux))))
-  (is (equal "chromium" (chrome::default-browser-from-desktop-file "chromium.desktop")))
-  (is (null (chrome::default-browser-from-desktop-file "firefox.desktop"))))
+(defun test-connector-prefs (connector folder &key (state 1) version reasons)
+  (let ((entry (nlk:json-object "path" folder "state" state)))
+    (when version
+      (setf (gethash "manifest" entry) (nlk:json-object "version" version)))
+    (when reasons
+      (setf (gethash "disable_reasons" entry) (coerce reasons 'vector)))
+    (let ((settings (nlk:make-json-object)))
+      (setf (gethash connector settings) entry)
+      (nlk:json-object "extensions" (nlk:json-object "settings" settings)))))
 
-(deftest chrome-cell-browser-openers-by-os ()
-  (is (equal '(("open" "-a" "Brave Browser" "brave://extensions"))
-             (chrome::browser-openers "brave" :os :macos)) "mac app name without .app")
-  (is (equal '(("open" "-a" "/Applications/Brave Browser.app" "brave://extensions"))
-             (chrome::browser-openers "brave" :os :macos :resolved "/Applications/Brave Browser.app")))
-  (is (equal '(("/usr/bin/brave-browser" "brave://extensions"))
-             (chrome::browser-openers "brave" :os :linux :resolved "/usr/bin/brave-browser")))
-  (is (equal '(("cmd" "/c" "start" "" "brave.exe" "brave://extensions"))
-             (chrome::browser-openers "brave" :os :windows)))
-  (is (equal '(("cmd" "/c" "start" "" "C:/Apps/Brave/brave.exe" "brave://extensions"))
-             (chrome::browser-openers "brave" :os :windows :resolved "C:/Apps/Brave/brave.exe"))))
+(defun test-prefs-root (parent tag)
+  (let ((root (merge-pathnames (format nil "~a/" tag) parent)))
+    (ensure-directories-exist root)
+    root))
 
-(deftest chrome-cell-installed-openers-use-resolved-path ()
-  (when (uiop:os-macosx-p)
-    (with-temp-directory (apps "apps")
-      (ensure-directories-exist (merge-pathnames "Brave Browser.app/" apps))
-      (with-saved-globals ((chrome::*mac-app-directories* (list apps)))
-        (let ((resolved (chrome::path-string
-                         (chrome::browser-installed-path "brave" :os :macos))))
-          (is (search "Brave Browser.app" resolved))
-          (is (equal (list (list "open" "-a" resolved "brave://extensions"))
-                     (chrome::installed-browser-openers "brave")))))
-      (with-saved-globals ((chrome::*mac-app-directories*
-                            (list (merge-pathnames "empty/" apps))))
-        (is (equal '(("open" "-a" "Brave Browser" "brave://extensions"))
-                   (chrome::installed-browser-openers "brave")))))))
+(defun profile-status-stub (alist)
+  (lambda (id) (cdr (assoc id alist :test #'string-equal))))
 
-(deftest chrome-cell-dialog-marks-installed-running-and-default (with-chrome-session (sid))
+(defun diagnosis-texts (sid &key browser (installed t) (running t) profiles)
+  "(values CONNECTION-LINE STATUS DOCTOR) for the stubbed browser diagnosis seams."
+  (with-saved-globals ((chrome::*browser* browser)
+                       (chrome::*browser-installed-p* (lambda (id) (declare (ignore id)) installed))
+                       (chrome::*browser-running-p* (lambda (id) (declare (ignore id)) running))
+                       (chrome::*extension-profile-status* (profile-status-stub profiles))
+                       (chrome::*doctor-timeout-seconds* 0.1))
+    (values (chrome::connection-line)
+            (slash-chrome "status" sid)
+            (slash-chrome "doctor" sid))))
+
+(deftest chrome-cell-profile-prefs-detect-connector-state (with-temp-directory (parent "chrome-prefs"))
+  (let* ((connector "abcdefghijklmnopabcdefghijklmnop")
+         (folder (merge-pathnames "connector/" parent))
+         (folder-text (string-right-trim "/\\" (uiop:native-namestring folder))))
+    (ensure-directories-exist folder)
+    ;; Enabled in Default: Local State selects it, Preferences carries the entry.
+    (let ((root (test-prefs-root parent "enabled")))
+      (write-json-test-file (merge-pathnames "Local State" root)
+                            (nlk:json-object "profile" (nlk:json-object "last_used" "Default")))
+      (write-json-test-file (merge-pathnames "Default/Preferences" root)
+                            (test-connector-prefs connector folder-text
+                                                  :version "0.15.51.6"))
+      (let ((status (chrome::extension-status-in-directory root connector folder-text)))
+        (is (eq :enabled (getf status :state)))
+        (is (equal "Default" (getf status :profile)))
+        (is (equal "0.15.51.6" (getf status :version)))))
+    ;; Secure Preferences wins; state 0 or a disable reason means disabled.
+    (let ((root (test-prefs-root parent "disabled")))
+      (write-json-test-file (merge-pathnames "Default/Preferences" root) (nlk:json-object))
+      (write-json-test-file (merge-pathnames "Default/Secure Preferences" root)
+                            (test-connector-prefs connector folder-text :state 0))
+      (let ((status (chrome::extension-status-in-directory root connector folder-text)))
+        (is (eq :disabled (getf status :state)))
+        (is (equal "Default" (getf status :profile)))))
+    (let ((root (test-prefs-root parent "reasons")))
+      (write-json-test-file (merge-pathnames "Default/Preferences" root)
+                            (test-connector-prefs connector folder-text :reasons '(1)))
+      (is (eq :disabled (getf (chrome::extension-status-in-directory root connector folder-text)
+                              :state))))
+    ;; Readable prefs without the connector: missing.
+    (let ((root (test-prefs-root parent "missing")))
+      (write-json-test-file (merge-pathnames "Default/Preferences" root)
+                            (nlk:json-object "extensions" (nlk:json-object "settings" (nlk:json-object))))
+      (is (eq :missing (getf (chrome::extension-status-in-directory root connector folder-text)
+                             :state))))
+    ;; Malformed Local State is ignored; an unreadable profile is skipped.
+    (let ((root (test-prefs-root parent "unreadable")))
+      (let ((state (merge-pathnames "Local State" root)))
+        (ensure-directories-exist state)
+        (with-open-file (out state :direction :output :if-exists :supersede)
+          (write-string "not json" out)))
+      (let ((prefs (merge-pathnames "Default/Preferences" root)))
+        (ensure-directories-exist prefs)
+        (with-open-file (out prefs :direction :output :if-exists :supersede)
+          (write-string "not json" out)))
+      (is (null (chrome::extension-status-in-directory root connector folder-text)) "no readable profile prefs: NIL, never an error")
+      (write-json-test-file (merge-pathnames "Profile 1/Preferences" root)
+                            (test-connector-prefs connector folder-text))
+      (let ((status (chrome::extension-status-in-directory root connector folder-text)))
+        (is (eq :enabled (getf status :state)))
+        (is (equal "Profile 1" (getf status :profile))))
+      (is (eq :enabled (getf (chrome::extension-status-in-directory root "no-such-id" folder-text) :state)) "the connector folder path identifies an unpacked extension")
+      (let ((root (test-prefs-root parent "gone")))
+        (write-json-test-file (merge-pathnames "Default/Preferences" root)
+                              (test-connector-prefs connector "/no/such/folder"))
+        (is (eq :missing (getf (chrome::extension-status-in-directory root connector folder-text) :state)) "an entry whose folder is gone reads as missing"))
+      ;; Local State's last_used profile is checked first.
+      (let ((root (test-prefs-root parent "last-used")))
+        (write-json-test-file (merge-pathnames "Local State" root)
+                              (nlk:json-object "profile" (nlk:json-object "last_used" "Profile 2")))
+        (write-json-test-file (merge-pathnames "Default/Preferences" root)
+                              (test-connector-prefs connector folder-text :state 0))
+        (write-json-test-file (merge-pathnames "Profile 2/Preferences" root)
+                              (test-connector-prefs connector folder-text :state 1))
+        (write-json-test-file (merge-pathnames "Profile 3/Preferences" root)
+                              (test-connector-prefs connector folder-text :state 1))
+        (let ((status (chrome::extension-status-in-directory root connector folder-text)))
+          (is (eq :enabled (getf status :state)))
+          (is (equal "Profile 2" (getf status :profile)) "last-used wins, not the last folder")))
+      ;; Without last_used, last_active_profiles orders the profiles.
+      (let ((root (test-prefs-root parent "active")))
+        (write-json-test-file (merge-pathnames "Local State" root)
+                              (nlk:json-object "profile"
+                                               (nlk:json-object "last_active_profiles" #("Profile 3"))))
+        (write-json-test-file (merge-pathnames "Default/Preferences" root)
+                              (test-connector-prefs connector folder-text :state 1))
+        (write-json-test-file (merge-pathnames "Profile 3/Preferences" root)
+                              (test-connector-prefs connector folder-text :state 1))
+        (let ((status (chrome::extension-status-in-directory root connector folder-text)))
+          (is (equal "Profile 3" (getf status :profile))))))))
+
+(deftest chrome-cell-diagnosis-names-the-next-step (with-chrome-session (sid))
   (with-chrome-port (port)
-    (let ((saved nil))
-      (with-saved-globals ((chrome::*config-read* (lambda (path) (declare (ignore path)) saved))
-                           (chrome::*config-write* (lambda (path value)
-                                                     (declare (ignore path))
-                                                     (setf saved value)))
-                           (chrome::*installed-browsers* (lambda () '("chrome" "brave")))
-                           (chrome::*running-browsers* (lambda () '("brave")))
-                           (chrome::*default-browser* (lambda () "brave")))
-        (with-cell-stop ((chrome-start "background" t))
-          (multiple-value-bind (text dialog) (slash-chrome "onboard" sid)
-            (is (search "Chrome is the default" text))
-            (let* ((rows (nle::json-array dialog "rows"))
-                   (details (map 'list (lambda (row) (nle::json-value row :text "detail")) rows)))
-              (is (search "chrome://extensions · installed" (nth 0 details)))
-              (is (not (search "not installed" (nth 0 details))))
-              (is (search "brave://extensions · installed, default, running" (nth 2 details)))
-              (is (search "edge://extensions · not installed" (nth 3 details)))))
-          (multiple-value-bind (text dialog) (slash-chrome "onboard edge" sid)
-            (is (search "Microsoft Edge" text))
-            (is (search "not installed" text))
-            (is (search "/chrome browser" text))
-            (is (null saved) "a browser not installed is not remembered")
-            (is dialog "and the dialog offers another choice"))
-          (let ((text (slash-chrome "onboard brave" sid)))
-            (is (equal "brave" saved))
-            (is (search "brave://extensions" text))
-            (is (search (namestring (chrome::extension-directory)) text))))))))
+    (with-cell-stop ((chrome-start "background" t))
+      (let ((folder (chrome::extension-folder-text)))
+        ;; Chosen browser not installed: name it and point at /chrome browser.
+        (multiple-value-bind (line status doctor)
+            (diagnosis-texts sid :browser "brave" :installed nil)
+          (is (search "extension never polled" line))
+          (is (search "Brave is not installed" line))
+          (is (search "/chrome browser" line))
+          (is (search "Brave is not installed" status))
+          (is (search "not polling" doctor))
+          (is (search "Brave is not installed" doctor)))
+        ;; Installed but not running: open it and load the folder at its page.
+        (multiple-value-bind (line status doctor)
+            (diagnosis-texts sid :browser "edge" :running nil)
+          (is (search "open Microsoft Edge" line))
+          (is (search folder line))
+          (is (search "edge://extensions" line))
+          (is (search "open Microsoft Edge" status))
+          (is (search "not polling" doctor))
+          (is (search "edge://extensions" doctor)))
+        ;; Running, extension never loaded: load from the folder at the chosen page.
+        (multiple-value-bind (line status doctor)
+            (diagnosis-texts sid :browser "brave"
+                             :profiles '(("brave" . (:state :missing :profile "Default"))))
+          (is (search (format nil "load the extension from ~a at brave://extensions in Brave" folder)
+                      line))
+          (is (search "brave://extensions" status))
+          (is (not (search "chrome://extensions" line)) "the chosen browser's page, not Chrome's")
+          (is (search "not polling" doctor))
+          (is (search "brave://extensions" doctor)))
+        ;; Disabled in the chosen browser: say so and name its page.
+        (multiple-value-bind (line status doctor)
+            (diagnosis-texts sid :browser "edge"
+                             :profiles '(("edge" . (:state :disabled :profile "Default"))))
+          (is (search "disabled in Microsoft Edge" line))
+          (is (search "enable it at edge://extensions" line))
+          (is (search folder line))
+          (is (search "disabled in Microsoft Edge" status))
+          (is (search "disabled in Microsoft Edge" doctor)))
+        ;; Enabled but never polled: reload it at the chosen page.
+        (let ((line (diagnosis-texts sid :browser "vivaldi"
+                                     :profiles '(("vivaldi" . (:state :enabled :profile "Default"))))))
+          (is (search "reload 'Nodecode Chrome Connector' at vivaldi://extensions" line))
+          (is (search folder line)))
+        ;; Loaded in another browser: name it and offer /chrome browser.
+        (multiple-value-bind (line status doctor)
+            (diagnosis-texts sid :browser "chrome"
+                             :profiles '(("chrome" . (:state :missing))
+                                         ("brave" . (:state :enabled))))
+          (is (search "the extension is loaded in Brave" line))
+          (is (search "/chrome browser brave" line))
+          (is (search "the extension is loaded in Brave" status))
+          (is (search "the extension is loaded in Brave" doctor)))
+        ;; Version mismatch from profile prefs: reload at the chosen page.
+        (multiple-value-bind (line status doctor)
+            (diagnosis-texts sid :browser "chromium"
+                             :profiles '(("chromium" . (:state :enabled :version "0.15.40"
+                                                                 :profile "Default"))))
+          (is (search "extension 0.15.40 differs from vendored 0.15.51.6 in Chromium" line))
+          (is (search "chrome://extensions" line))
+          (is (not (search "extension connected" line)))
+          (is (search "0.15.40" status))
+          (is (search "0.15.40" doctor)))
+        ;; Unreadable profile prefs: fall back to bridge poll wording, with a next step.
+        (multiple-value-bind (line status doctor)
+            (diagnosis-texts sid :browser "chrome" :profiles nil)
+          (is (search "extension never polled: load the extension from" line))
+          (is (search (format nil "~a at chrome://extensions in Google Chrome" folder) line))
+          (is (search "never polled: load the extension from" status))
+          (is (search "not polling" doctor)))
+        ;; Seen before but quiet now: the same diagnosis, worded as not polling.
+        (setf (chrome::bridge-last-seen chrome::*bridge*) (- (get-universal-time) 400))
+        (let ((line (diagnosis-texts sid :browser "brave" :installed nil)))
+          (is (search "extension not polling: Brave is not installed" line)))))))
+
+(deftest chrome-cell-connected-status-warns-wrong-browser-and-old-version (with-chrome-session (sid))
+  (with-chrome-port (port)
+    (with-cell-stop ((chrome-start "background" t))
+      (with-fake-extension (port (lambda (command) (declare (ignore command))
+                                   (values t (nlk:json-object "tabs" #()))))
+        (is (await () (chrome::bridge-connected-p chrome::*bridge*)))
+        ;; Polling, but local prefs say the chosen browser lacks the connector
+        ;; while another browser has it loaded.
+        (with-saved-globals ((chrome::*browser* "chrome")
+                             (chrome::*extension-profile-status*
+                              (profile-status-stub '(("chrome" . (:state :missing))
+                                                     ("brave" . (:state :enabled))))))
+          (let ((line (chrome::connection-line))
+                (status (chrome:status :session-id sid)))
+            (is (search "extension connected (the extension is loaded in Brave, not Google Chrome" line))
+            (is (search "run /chrome browser brave" status))
+            (is (search "extension: connected (Nodecode Chrome Connector fake" status))))
+        ;; Polling, but the profile prefs carry an older connector version.
+        (with-saved-globals ((chrome::*browser* "chromium")
+                             (chrome::*extension-profile-status*
+                              (profile-status-stub '(("chromium" . (:state :enabled
+                                                                     :version "0.15.40"
+                                                                     :profile "Default"))))))
+          (let ((line (chrome::connection-line))
+                (status (chrome:status :session-id sid)))
+            (is (search "extension connected (extension 0.15.40 differs from vendored 0.15.51.6: reload it at chrome://extensions" line))
+            (is (search "0.15.40" status))
+            (is (not (search "never polled" status)))))))))
+
+(deftest chrome-cell-doctor-and-refusals-use-chosen-page (with-chrome-bridge (port bridge))
+  (with-saved-globals ((chrome::*browser* "brave"))
+    ;; Doctor's version warning names the chosen browser's extensions page.
+    (let ((report (chrome::doctor-report bridge
+                                         (nlk:json-object "extensionVersion" "0.15.40")
+                                         2
+                                         (nlk:json-object "arithmetic" 2
+                                                          "location" "https://example.com/x"))))
+      (is (search "brave://extensions" report))
+      (is (not (search "chrome://extensions" report))))
+    ;; Two-profile and foreign-poll refusals use the same page.
+    (is (search "brave://extensions" (chrome::two-profiles-text bridge 2)))
+    (is (search "brave://extensions" (chrome::profiles-line 2)))
+    (setf (chrome::bridge-foreign-seen bridge) (get-universal-time)
+          (chrome::bridge-foreign-name bridge) "Pi Chrome Connector")
+    (is (search "remove it at brave://extensions" (chrome::connection-line)))
+    ;; A send timeout names the same page.
+    (is-present (condition (signals-error chrome:chrome-timeout
+                            (chrome::bridge-send bridge "tab.list" nil :timeout 0.1)))
+      "a send timeout says where to reload"
+      (is (search "brave://extensions" (princ-to-string condition)))
+      (is (not (search "chrome://extensions" (princ-to-string condition)))))))

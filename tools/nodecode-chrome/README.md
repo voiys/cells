@@ -48,6 +48,14 @@ same `chrome.*` APIs, and each has its own extensions page (`chrome://extensions
 `arc://extensions`). The browser is remembered as `chrome.browser` in the
 shared config.
 
+When the extension is not polling, **Status** and **Doctor** name the chosen
+browser's install, whether it is running, and (best effort, from Chromium's
+Local State and profile `Preferences`/`Secure Preferences`) whether the
+extension is enabled, disabled, missing, loaded in another browser, or an
+older version, with one next step and the chosen browser's extensions page.
+Unreadable profile files fall back to the bridge poll state and the folder to
+load.
+
 Load the extension in one Chrome profile. Every profile that loads the folder
 shares its name and secret, so the bridge cannot tell which browser a command
 or a tab id is for: while two poll, every command is refused with the fix, and
@@ -77,6 +85,6 @@ defend you against your own account.
 
 An extension loaded before the secret existed hears the newer version on its
 next poll and reloads itself. **Status** in `/chrome` names one that still polls
-without the secret; reload it at `chrome://extensions`.
+without the secret; reload it at the chosen browser's extensions page.
 
 Tests: `just chrome-check` in nodecode.

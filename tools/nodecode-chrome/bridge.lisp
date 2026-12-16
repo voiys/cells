@@ -80,6 +80,99 @@ a long poll and a margin.")
 (defvar *bridge* nil
   "The one live bridge, or NIL.")
 
+;;; --- browsers -------------------------------------------------------------
+
+(defparameter *chromium-browsers*
+  '(("chrome" "Google Chrome" "chrome://extensions" "Google Chrome" ("google-chrome-stable" "google-chrome"))
+    ("chromium" "Chromium" "chrome://extensions" "Chromium" ("chromium" "chromium-browser"))
+    ("brave" "Brave" "brave://extensions" "Brave Browser" ("brave-browser" "brave"))
+    ("edge" "Microsoft Edge" "edge://extensions" "Microsoft Edge" ("microsoft-edge-stable" "microsoft-edge"))
+    ("vivaldi" "Vivaldi" "vivaldi://extensions" "Vivaldi" ("vivaldi-stable" "vivaldi"))
+    ("arc" "Arc" "arc://extensions" "Arc" nil))
+  "Chromium-based browsers /chrome knows: id, name, extensions page, macOS app
+name, and Linux executables. The extension speaks the same chrome.* APIs and
+chrome-extension:// origin in all of them.")
+
+(defparameter *browser-locations*
+  '(("chrome"
+     :mac-processes ("Google Chrome" "Google Chrome Helper")
+     :win-processes ("chrome.exe")
+     :win-exes ("chrome.exe" "chrome")
+     :linux-processes ("chrome")
+     :win-paths ("Google/Chrome/Application/chrome.exe")
+     :user-data-mac ("Library" "Application Support" "Google" "Chrome")
+     :user-data-linux (".config" "google-chrome")
+     :user-data-win ("Google" "Chrome" "User Data"))
+    ("chromium"
+     :mac-processes ("Chromium" "Chromium Helper")
+     :win-processes ("chrome.exe" "chromium.exe")
+     :win-exes ("chromium.exe" "chromium")
+     :linux-processes ("chromium" "chrome")
+     :win-paths ("Chromium/Application/chrome.exe")
+     :user-data-mac ("Library" "Application Support" "Chromium")
+     :user-data-linux (".config" "chromium")
+     :user-data-win ("Chromium" "User Data"))
+    ("brave"
+     :mac-processes ("Brave Browser" "Brave Browser Helper")
+     :win-processes ("brave.exe")
+     :win-exes ("brave.exe" "brave" "brave-browser")
+     :linux-processes ("brave" "brave-browser")
+     :win-paths ("BraveSoftware/Brave-Browser/Application/brave.exe")
+     :user-data-mac ("Library" "Application Support" "BraveSoftware" "Brave-Browser")
+     :user-data-linux (".config" "BraveSoftware" "Brave-Browser")
+     :user-data-win ("BraveSoftware" "Brave-Browser" "User Data"))
+    ("edge"
+     :mac-processes ("Microsoft Edge" "Microsoft Edge Helper")
+     :win-processes ("msedge.exe")
+     :win-exes ("msedge.exe" "msedge")
+     :linux-processes ("msedge")
+     :win-paths ("Microsoft/Edge/Application/msedge.exe")
+     :user-data-mac ("Library" "Application Support" "Microsoft Edge")
+     :user-data-linux (".config" "microsoft-edge")
+     :user-data-win ("Microsoft" "Edge" "User Data"))
+    ("vivaldi"
+     :mac-processes ("Vivaldi" "Vivaldi Helper")
+     :win-processes ("vivaldi.exe")
+     :win-exes ("vivaldi.exe" "vivaldi")
+     :linux-processes ("vivaldi" "vivaldi-bin")
+     :win-paths ("Vivaldi/Application/vivaldi.exe")
+     :user-data-mac ("Library" "Application Support" "Vivaldi")
+     :user-data-linux (".config" "vivaldi")
+     :user-data-win ("Vivaldi" "User Data"))
+    ("arc"
+     :mac-processes ("Arc" "Arc Helper")
+     :win-processes ("arc.exe")
+     :win-exes ("arc.exe")
+     :linux-processes ("arc")
+     :win-paths ("Arc/Arc.exe")
+     :user-data-mac ("Library" "Application Support" "Arc" "User Data")
+     :user-data-linux (".config" "arc" "User Data")
+     :user-data-win ("Arc" "User Data")))
+  "Where each browser ID installs, runs and keeps its profiles, by OS:
+:MAC-PROCESSES, :WIN-PROCESSES and :LINUX-PROCESSES are process image names,
+:WIN-EXES and :WIN-PATHS locate Windows installs, and :USER-DATA-* name its
+user data directory.")
+
+(defvar *browser* "chrome"
+  "The Chromium browser id the extension is loaded in, from the config's
+chrome.browser setting at start.")
+
+(defun browser-entry (id)
+  (and (stringp id) (find id *chromium-browsers* :key #'first :test #'string-equal)))
+
+(defun browser-name (id)
+  (second (browser-entry id)))
+
+(defun browser-page (id)
+  (third (browser-entry id)))
+
+(defun browser-location (id key)
+  (and (stringp id) (getf (cdr (assoc id *browser-locations* :test #'string-equal)) key)))
+
+(defun extension-page (&optional (browser *browser*))
+  "BROWSER's extensions page, for messages and next steps."
+  (or (browser-page browser) "chrome://extensions"))
+
 ;;; --- state ----------------------------------------------------------------
 
 (nlk:define-record (pending (:constructor %make-pending))
@@ -194,14 +287,14 @@ forgetting the older ones. Call with BRIDGE's lock held."
 (defun two-profiles-text (bridge profiles)
   (format nil "~d Chrome profiles run '~a' against this bridge, so a command would go to ~
                whichever polls first and a tab id from one is unknown to the other. Turn it ~
-               off at chrome://extensions in every profile but the one to drive; commands ~
-               work again within half a minute."
-          profiles bridge.name))
+               off at ~a in every profile but the one to drive; commands work again ~
+               within half a minute."
+          profiles bridge.name (extension-page)))
 
 (defun profiles-line (profiles)
   (format nil "~d Chrome profiles run the extension; commands are refused until it is off ~
-               at chrome://extensions in all but one"
-          profiles))
+               at ~a in all but one"
+          profiles (extension-page)))
 
 ;;; --- sending --------------------------------------------------------------
 
@@ -249,31 +342,30 @@ forgetting the older ones. Call with BRIDGE's lock held."
                                        command but never returned a result. The action may be ~
                                        long-running, or the result post failed. Run /chrome ~
                                        doctor; if it persists, reload 'Nodecode Chrome Connector' at ~
-                                       chrome://extensions."
-                             timeout))
+                                       ~a."
+                             timeout (extension-page)))
                     ((and (or (null age) (> age 60)) (foreign-polling-p bridge))
                      (format nil "Timed out after ~as: Chrome has '~a' polling instead of ~
-                                       '~a'. Remove it at chrome://extensions, then install ~
-                                       this one from /chrome."
-                             timeout bridge.foreign-name bridge.name))
+                                       '~a'. Remove it at ~a, then install this one from /chrome."
+                             timeout bridge.foreign-name bridge.name (extension-page)))
                     ((and (or (null age) (> age 60)) (unauthorized-polling-p bridge))
                      (format nil "Timed out after ~as: an extension is polling without this ~
                                        bridge's secret, most likely a build from before it. Reload ~
-                                       'Nodecode Chrome Connector' at chrome://extensions, or install ~
-                                       it from /chrome and load the folder it names."
-                             timeout))
+                                       'Nodecode Chrome Connector' at ~a, or install it from ~
+                                       /chrome and load the folder it names."
+                             timeout (extension-page)))
                     ((or (null age) (> age 60))
                      (format nil "Timed out after ~as: the Chrome extension is not polling ~
                                        (last seen ~a). Install it from /chrome, then load the folder it ~
-                                       names in your normal Chrome profile and keep that Chrome ~
-                                       window open."
-                             timeout (if age (format nil "~ds ago" age) "never")))
+                                       names at ~a and keep that browser window open."
+                             timeout (if age (format nil "~ds ago" age) "never")
+                             (extension-page)))
                     (t
                      (format nil "Timed out after ~as: the Chrome extension is polling ~
                                        (last seen ~ds ago) but did not pick up this command in ~
                                        time. Retry; if it persists, reload 'Nodecode Chrome Connector' ~
-                                       at chrome://extensions."
-                             timeout age))))))))))
+                                       at ~a."
+                             timeout age (extension-page)))))))))))
 
 ;;; --- request plumbing -----------------------------------------------------
 

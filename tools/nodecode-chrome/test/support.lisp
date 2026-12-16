@@ -89,7 +89,13 @@ so SEND finds it; stop it on unwind."
   `(let ((,port-var (temp-gateway-port))
          (,bridge-var nil))
      (declare (ignorable ,port-var ,bridge-var))
-     (with-saved-globals (chrome::*bridge* (chrome::*bridge-port* ,port-var))
+     (with-saved-globals (chrome::*bridge* (chrome::*bridge-port* ,port-var)
+                          (chrome::*browser-installed-p*
+                           (lambda (id) (declare (ignore id)) t))
+                          (chrome::*browser-running-p*
+                           (lambda (id) (declare (ignore id)) t))
+                          (chrome::*extension-profile-status*
+                           (lambda (id) (declare (ignore id)) nil)))
        (nlk:with-cleanup ((when ,bridge-var (chrome::stop-bridge ,bridge-var))
                           (setf chrome::*bridge* nil))
          (setf ,bridge-var (chrome::start-bridge :port ,port-var :version ,version)

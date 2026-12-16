@@ -277,11 +277,16 @@ real input layer. :snapshot t returns a fresh snapshot after the click."
                            (advertising extension ~a)~%extension: ~a~%"
                       (bridge-url bridge) (or (and owner (nlk:json-value owner :text "version")) "?")
                       (cond ((< 1 profiles) (profiles-line profiles))
-                            ((null age) "never polled")
+                            ((null age)
+                             (format nil "never polled: ~a"
+                                     (diagnosis-next-step (browser-diagnosis))))
                             ((nlk:json-value owner :boolean "connected")
-                             (format nil "connected (~a, last poll ~ds ago)"
-                                     (or (nlk:json-value owner :text "clientName") "unnamed") age))
-                            (t (format nil "not polling (last seen ~ds ago)" age))))))
+                             (let ((warnings (connected-warnings)))
+                               (format nil "connected (~a, last poll ~ds ago)~@[; ~{~a~^; ~}~]"
+                                       (or (nlk:json-value owner :text "clientName") "unnamed") age
+                                       warnings)))
+                            (t (format nil "not polling (last seen ~ds ago): ~a" age
+                                       (diagnosis-next-step (browser-diagnosis))))))))
            (owner (format out "bridge: ~a~%" (refused-secret-text bridge)))
            (t (format out "bridge: ~a is held by a process that is not a Chrome bridge~%"
                       (bridge-url bridge))))))
@@ -291,10 +296,14 @@ real input layer. :snapshot t returns a fresh snapshot after the click."
          (format out "bridge: ~a (advertising extension ~a)~%extension: ~a~%"
                  (bridge-url bridge) (bridge-version bridge)
                  (cond ((< 1 profiles) (profiles-line profiles))
-                       ((null age) "never polled")
+                       ((null age)
+                        (format nil "never polled: ~a"
+                                (diagnosis-next-step (browser-diagnosis))))
                        ((bridge-connected-p bridge)
-                        (format nil "connected (~a, last poll ~ds ago)"
-                                (or (bridge-client-name bridge) "unnamed") age))
-                       (t (format nil "not polling (last seen ~ds ago)" age)))))))
+                        (let ((warnings (connected-warnings)))
+                          (format nil "connected (~a, last poll ~ds ago)~@[; ~{~a~^; ~}~]"
+                                  (or (bridge-client-name bridge) "unnamed") age warnings)))
+                       (t (format nil "not polling (last seen ~ds ago): ~a" age
+                                  (diagnosis-next-step (browser-diagnosis)))))))))
     (format out "session ~a: background ~:[off~;on~]"
             (or session-id "none bound") (session-background session-id))))
