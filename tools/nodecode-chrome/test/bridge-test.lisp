@@ -597,3 +597,249 @@ outlives CLACK:STOP when nobody joins the handler that owns it."
         (bt2:join-thread thread))
       (is (eq outcome :offline))
       (is (< elapsed 0.3)))))
+
+(deftest chrome-cell-bridge-profile-target-routes-exactly (with-chrome-bridge (port bridge))
+  ;; Two profiles of the chosen browser poll: a targeted command goes to the
+  ;; exact instance's poller, untargeted still refuses, and POST /command
+  ;; carries the same target.
+  (with-saved-globals ((chrome::*long-poll-seconds* 0.5)
+                       (chrome::*profile-quiet-seconds* 2))
+    (with-fake-extension (port (lambda (command)
+                                 (declare (ignore command))
+                                 (values t "profile a"))
+                          :instance "a" :browser "chrome")
+      (with-fake-extension (port (lambda (command)
+                                   (declare (ignore command))
+                                   (values t "profile b"))
+                            :instance "b" :browser "chrome")
+        (is (await () (eql 2 (chrome::profile-count bridge))))
+        (is (equal "profile b" (chrome::bridge-send bridge "tab.list" nil :timeout 5
+                                                    :browser "chrome" :profile "b")))
+        (is (equal "profile a" (chrome::bridge-send bridge "tab.list" nil :timeout 5
+                                                    :profile "a")))
+        (is-present (condition (signals-error chrome:chrome-command-failed
+                                 (chrome::bridge-send bridge "tab.list" nil :timeout 5)))
+          "untargeted send still refuses two profiles"
+          (is (search "2 Chrome profiles" (princ-to-string condition))))
+        (is-present (condition (signals-error chrome:chrome-command-failed
+                                 (chrome::bridge-send bridge "tab.list" nil :timeout 5
+                                                      :profile "nope")))
+          "an unknown profile is named with the live ones"
+          (is (search "Chrome profile 'nope' is not polling this bridge"
+                      (princ-to-string condition)))
+          (is (search "Chrome (profile a), Chrome (profile b)"
+                      (princ-to-string condition))))
+        (multiple-value-bind (status body)
+            (bridge-http port :post "/command" :secret (chrome::bridge-secret bridge)
+                         :body (nlk:json-object "action" "tab.list"
+                                                "browser" "chrome" "profile" "b"
+                                                "timeoutMs" 5000))
+          (is (eql status 200))
+          (is (equal "profile b" (nlk:json-value body :text "result"))))
+        (is (null (chrome::bridge-queue bridge)))
+        (is (zerop (hash-table-count (chrome::bridge-pending bridge))))))))
+
+(deftest chrome-cell-bridge-legacy-and-modern-profiles-coexist (with-chrome-bridge (port bridge))
+  ;; A poll without ?instance= is tracked under the empty instance and serves
+  ;; untargeted commands alone; beside a modern profile it is a second Chrome
+  ;; profile, so untargeted sends refuse until the modern one is targeted.
+  (with-saved-globals ((chrome::*long-poll-seconds* 0.3)
+                       (chrome::*profile-quiet-seconds* 1))
+    (with-fake-extension (port (lambda (command)
+                                 (declare (ignore command))
+                                 (values t "legacy ran")))
+      (is (await () (eql 1 (chrome::profile-count bridge))))
+      (is (equal "" (first (first (chrome::live-profiles bridge)))) "legacy poller uses the empty instance")
+      (is (equal "legacy ran" (chrome::bridge-send bridge "tab.list" nil :timeout 5)))
+      (with-fake-extension (port (lambda (command)
+                                   (declare (ignore command))
+                                   (values t "modern ran"))
+                            :instance "modern" :browser "chrome")
+        (is (await () (eql 2 (chrome::profile-count bridge))))
+        (is-present (condition (signals-error chrome:chrome-command-failed
+                                 (chrome::bridge-send bridge "tab.list" nil :timeout 5)))
+          "legacy plus modern is two profiles: untargeted refused"
+          (is (search "2 Chrome profiles" (princ-to-string condition)))
+          (is (search "Chrome (profile unknown), Chrome (profile modern)"
+                      (princ-to-string condition))))
+        (is (equal "modern ran" (chrome::bridge-send bridge "tab.list" nil :timeout 5
+                                                      :profile "modern"))))
+      (is (await () (eql 1 (chrome::profile-count bridge))))
+      (is (equal "legacy ran" (chrome::bridge-send bridge "tab.list" nil :timeout 5))))))
+
+(deftest chrome-cell-bridge-busy-poller-stays-live (with-chrome-bridge (port bridge))
+  ;; A poller with a delivered command stays live past *PROFILE-QUIET-SECONDS*
+  ;; and has its seen time refreshed when the result settles.
+  (with-saved-globals ((chrome::*long-poll-seconds* 0.2)
+                       (chrome::*profile-quiet-seconds* 0.3))
+    (with-fake-extension (port (lambda (command)
+                                 (declare (ignore command))
+                                 (sleep 1)
+                                 (values t "slow"))
+                          :instance "busy" :browser "chrome")
+      (is (await () (eql 1 (chrome::profile-count bridge))))
+      (let ((result nil))
+        (let ((sender (nlk:spawn "busy-sender"
+                        (setf result (chrome::bridge-send bridge "page.probe" nil :timeout 5)))))
+          (sleep 0.6)
+        (is (eql 1 (chrome::profile-count bridge)) "an in-flight poller is not evicted")
+        (is (plusp (chrome::poller-in-flight (gethash "busy" (chrome::bridge-instances bridge)))))
+        (bt2:join-thread sender)
+        (is (equal "slow" result))
+        (let ((poller (gethash "busy" (chrome::bridge-instances bridge))))
+          (is (zerop (chrome::poller-in-flight poller)))
+          (is (<= (- (get-universal-time) (chrome::poller-seen poller)) 2) "seen refreshed on settle")))))))
+
+(deftest chrome-cell-bridge-stale-next-is-superseded-by-a-new-generation
+    (with-chrome-bridge (port bridge))
+  ;; A second GET /next for the same instance bumps the poller's generation:
+  ;; the first handler answers "none" at once instead of waiting out its
+  ;; deadline, and the command goes to the newer handler.
+  (with-saved-globals ((chrome::*long-poll-seconds* 4))
+    (let* ((secret (chrome::bridge-secret bridge))
+           (query "/next?name=Nodecode%20Chrome%20Connector%20fake&instance=stale&browser=chrome")
+           (first-reply nil)
+           (second-reply nil)
+           (first (nlk:spawn "stale-poll"
+                    (setf first-reply (multiple-value-list
+                                       (bridge-http port :get query :origin +fake-origin+
+                                                    :secret secret :timeout 10))))))
+      (is (await () (gethash "stale" (chrome::bridge-instances bridge))) "first poll registered")
+      (sleep 0.2)
+      (let ((fresh-poll (nlk:spawn "fresh-poll"
+                          (setf second-reply (multiple-value-list
+                                              (bridge-http port :get query :origin +fake-origin+
+                                                           :secret secret :timeout 10)))))
+            (started (get-internal-real-time)))
+        (declare (ignore fresh-poll))
+        (bt2:join-thread first)
+        (is (< (/ (- (get-internal-real-time) started) internal-time-units-per-second) 2) "stale /next answered at once")
+        (is (equal "none" (nlk:json-value (second first-reply) :text "type")))
+        (let ((result nil))
+          (let ((sender (nlk:spawn "generation-sender"
+                           (setf result (chrome::bridge-send bridge "tab.list" nil
+                                                             :timeout 5 :profile "stale")))))
+            (is (await (:timeout 5) second-reply) "the fresh poll takes the command")
+            (let* ((body (second second-reply))
+                   (id (nlk:json-value body :text "command" "id")))
+              (is (equal "command" (nlk:json-value body :text "type")))
+              (is (eql 200 (bridge-http port :post "/result" :origin +fake-origin+ :secret secret
+                                        :body (nlk:json-object "id" id "ok" t "result" "fresh"))))
+              (bt2:join-thread sender)
+              (is (equal "fresh" result)))))))))
+
+(deftest chrome-cell-bridge-result-settles-once (with-chrome-bridge (port bridge))
+  ;; A second POST /result for the same id finds nothing: the first settled it.
+  (with-saved-globals ((chrome::*long-poll-seconds* 1))
+    (let* ((secret (chrome::bridge-secret bridge))
+           (result nil)
+           (sender (nlk:spawn "settle-sender"
+                     (setf result (chrome::bridge-send bridge "tab.list" nil :timeout 5)))))
+      (is (await () (chrome::bridge-queue bridge)) "the command waits for a poll")
+      (multiple-value-bind (status body)
+          (bridge-http port :get "/next?name=Nodecode%20Chrome%20Connector%20fake&instance=s1&browser=chrome"
+                       :origin +fake-origin+ :secret secret :timeout 3)
+        (is (eql 200 status))
+        (let ((id (nlk:json-value body :text "command" "id")))
+          (is (eql 200 (bridge-http port :post "/result" :origin +fake-origin+ :secret secret
+                                    :body (nlk:json-object "id" id "ok" t "result" "done"))))
+          (multiple-value-bind (status2 body2)
+              (bridge-http port :post "/result" :origin +fake-origin+ :secret secret
+                           :body (nlk:json-object "id" id "ok" t "result" "again"))
+            (is (eql status2 404))
+            (is (equal "unknown command id" (nlk:json-value body2 :text "error"))))))
+      (bt2:join-thread sender)
+      (is (equal "done" result))
+      (is (zerop (hash-table-count (chrome::bridge-pending bridge))))
+      (is (zerop (chrome::poller-in-flight (gethash "s1" (chrome::bridge-instances bridge))))))))
+
+(deftest chrome-cell-bridge-result-races-stop-settling-once (with-chrome-bridge (port bridge))
+  ;; /result racing STOP-BRIDGE: whichever settles first wins, the pending is
+  ;; signalled once and its poller's in-flight count lands back at zero.
+  (let* ((secret (chrome::bridge-secret bridge))
+         (result nil)
+         (outcome nil)
+         (sender (nlk:spawn "race-sender"
+                   (setf outcome (handler-case
+                                     (progn (setf result (chrome::bridge-send bridge "tab.list" nil
+                                                                              :timeout 5))
+                                            :ok)
+                                   (chrome:chrome-offline () :offline)
+                                   (chrome:chrome-command-failed () :failed)
+                                   (chrome:chrome-timeout () :timeout)))))
+         (id nil)
+         (stopped nil))
+    (is (await () (chrome::bridge-queue bridge)))
+    (multiple-value-bind (status body)
+        (bridge-http port :get "/next?name=Nodecode%20Chrome%20Connector%20fake&instance=r1&browser=chrome"
+                     :origin +fake-origin+ :secret secret :timeout 3)
+      (is (eql 200 status))
+      (setf id (nlk:json-value body :text "command" "id")))
+    (let ((status :none))
+      (let ((poster (nlk:spawn "race-poster"
+                       (setf status (ignore-errors
+                                     (bridge-http port :post "/result" :origin +fake-origin+
+                                                  :secret secret :timeout 3
+                                                  :body (nlk:json-object "id" id "ok" t "result" "won"))))))
+            (stopper (nlk:spawn "race-stopper"
+                         (sleep 0.01)
+                         (chrome::stop-bridge bridge)
+                         (setf stopped t))))
+        (bt2:join-thread poster)
+        (bt2:join-thread stopper))
+      (bt2:join-thread sender)
+      (is stopped)
+      (is (member status '(200 404 :none)))
+      (if (eql status 200)
+          (progn (is (eq outcome :ok)) (is (equal "won" result)))
+          (progn (is (eq outcome :failed)) (is (null result))))
+      (is (zerop (hash-table-count (chrome::bridge-pending bridge))))
+      (is (null (chrome::bridge-queue bridge)))
+      (let ((poller (gethash "r1" (chrome::bridge-instances bridge))))
+        (is (and poller (zerop (chrome::poller-in-flight poller))) "in-flight counted down once")))))
+
+(deftest chrome-cell-bridge-foreign-origin-is-seen-when-authenticated (with-chrome-bridge (port bridge))
+  (with-saved-globals ((chrome::*long-poll-seconds* 0.2))
+    (let ((other "chrome-extension://ponmlkjihgfedcbaponmlkjihgfedcba")
+          (secret (chrome::bridge-secret bridge)))
+      (is (eql 200 (bridge-http port :get "/next?name=Nodecode%20Chrome%20Connector%20fake"
+                                :origin other)))
+      (is (null (chrome::bridge-foreign-origin-seen bridge)) "secretless poll records no foreign origin")
+      (is (eql 200 (bridge-http port :get "/next?name=Nodecode%20Chrome%20Connector%20fake"
+                                :origin +fake-origin+ :secret secret)))
+      (is (eql 403 (bridge-http port :get "/next?name=Nodecode%20Chrome%20Connector%20fake"
+                                  :origin other :secret secret)))
+      (is (chrome::foreign-origin-polling-p bridge))
+      (let ((body (nth-value 1 (bridge-http port :get "/status"))))
+        (is (integerp (nlk:json-value body :number "foreignOriginSeenAt"))))
+      (is (eql 403 (bridge-http port :post "/result" :origin other :secret secret
+                                :body (nlk:json-object "id" "x" "ok" t))))
+      (is (equal +fake-origin+ (chrome::bridge-extension-origin bridge))))))
+
+(deftest chrome-cell-bridge-status-advertises-protocol-and-authorization (with-chrome-bridge (port bridge))
+  (let ((body (nth-value 1 (bridge-http port :get "/status"))))
+    (is (eql 2 (nlk:json-value body :integer "protocol")))
+    (is (equal '("browser-routing" "profile-routing")
+               (coerce (nlk:json-value body :array "capabilities") 'list)))
+    (multiple-value-bind (value present) (gethash "authorized" body)
+      (declare (ignore value))
+      (is present "authorized is reported either way"))
+    (is (null (nlk:json-value body :boolean "authorized")) "no bearer: not authorized")
+    (is (equal "server" (nlk:json-value body :text "mode"))))
+  (let ((body (nth-value 1 (bridge-http port :get "/status" :secret (chrome::bridge-secret bridge)))))
+    (is (nlk:json-value body :boolean "authorized") "bearer secret: authorized")))
+
+(deftest chrome-cell-bridge-timeout-uses-the-target-browsers-last-seen (with-chrome-bridge (port bridge :browser "chrome"))
+  ;; Per-browser last-seen: a fresh poller of another browser must not make the
+  ;; chosen browser look like it polled a moment ago.
+  (with-saved-globals ((chrome::*long-poll-seconds* 0.2)
+                       (chrome::*profile-quiet-seconds* 2))
+    (setf (gethash "brave" (chrome::bridge-browser-seen bridge)) (get-universal-time)
+          (gethash "chrome" (chrome::bridge-browser-seen bridge)) (- (get-universal-time) 120)
+          (chrome::bridge-last-seen bridge) (get-universal-time))
+    (is-present (condition (signals-error chrome:chrome-timeout
+                             (chrome::bridge-send bridge "tab.list" nil :timeout 0.3)))
+      "the timeout classifies by Chrome's own last-seen"
+      (is (search "last seen 12" (princ-to-string condition)))
+      (is (not (search "last seen 0s" (princ-to-string condition))))
+      (is (not (search "did not pick up" (princ-to-string condition)))))))

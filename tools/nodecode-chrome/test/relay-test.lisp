@@ -271,3 +271,191 @@ bound, else a fresh one), playing the process that serves it."
     (is (null chrome::*bridge*) "stop takes the relay down")
     (is-values (status) (bridge-http port :get "/status")
       (status eql 200))))
+
+(deftest chrome-cell-relay-targets-a-profile-per-command ()
+  ;; The profile rides in POST /command beside the browser: two Brave profiles
+  ;; on the owner are each reachable by name, and switching browser targets
+  ;; works in the same relay.
+  (with-saved-globals ((chrome::*long-poll-seconds* 0.5)
+                       (chrome::*profile-quiet-seconds* 2))
+    (let ((port nil))
+      (with-owner (port owner)
+        (with-relay (relay port (chrome::bridge-secret owner) :browser "brave")
+          (with-cell-stop ((owner-extension port owner (lambda (command)
+                                                        (declare (ignore command))
+                                                        (values t "brave one"))
+                                           :instance "b1" :browser "brave"))
+            (with-cell-stop ((owner-extension port owner (lambda (command)
+                                                          (declare (ignore command))
+                                                          (values t "brave two"))
+                                             :instance "b2" :browser "brave"))
+              (with-cell-stop ((owner-extension port owner (lambda (command)
+                                                            (declare (ignore command))
+                                                            (values t "chrome ran"))
+                                               :instance "c1" :browser "chrome"))
+                (is (await () (eql 3 (chrome::profile-count owner))))
+                (is (equal "brave two" (chrome::bridge-send relay "tab.list" nil :timeout 5
+                                                             :profile "b2")))
+                (is (equal "brave one" (chrome::bridge-send relay "tab.list" nil :timeout 5
+                                                             :profile "b1")))
+                (is (equal "chrome ran" (chrome::bridge-send relay "tab.list" nil :timeout 5
+                                                              :browser "chrome")))
+                (is-present (condition (signals-error chrome:chrome-command-failed
+                                         (chrome::bridge-send relay "tab.list" nil :timeout 5)))
+                  "untargeted relayed send still refuses two Brave profiles"
+                  (is (search "2 Brave profiles" (princ-to-string condition))))
+                (is (null (chrome::bridge-queue owner)))))))))))
+
+(deftest chrome-cell-relay-forwards-once-it-stood-down ()
+  ;; A relay object that stood down while *BRIDGE* is now the live bridge on
+  ;; its port forwards a late send transparently.
+  (with-saved-globals ((chrome::*reclaim-seconds* 0.1)
+                       (chrome::*long-poll-seconds* 0.5)
+                       (chrome::*profile-quiet-seconds* 2))
+    (let ((port nil)
+          (secret (chrome::make-bridge-secret)))
+      (with-owner (port owner :secret secret)
+        (with-relay (relay port secret :browser "brave")
+          (chrome::stop-bridge owner)
+          (is (await (:timeout 5) (chrome::bridge-p chrome::*bridge*)))
+          (is (chrome::relay-stopping-p relay) "the relay stood down")
+          (with-cell-stop ((start-fake-extension port (lambda (command)
+                                                        (declare (ignore command))
+                                                        (values t "brave two"))
+                                           :secret secret :origin +fake-origin+
+                                           :instance "b2" :browser "brave"))
+            (is (equal "brave two" (chrome::bridge-send relay "tab.list" nil :timeout 10
+                                                         :browser "brave" :profile "b2")) "forwards to the live bridge")))))))
+
+(deftest chrome-cell-relay-send-survives-owner-exit-with-its-target ()
+  ;; A send finds the owner gone and takes the port: the browser and profile
+  ;; it carried are used for the command on the new local bridge.
+  (with-saved-globals ((chrome::*reclaim-seconds* 600)
+                       (chrome::*long-poll-seconds* 0.5)
+                       (chrome::*profile-quiet-seconds* 2))
+    (let ((port nil)
+          (secret (chrome::make-bridge-secret)))
+      (with-owner (port owner :secret secret)
+        (with-relay (relay port secret :browser "brave")
+          (chrome::stop-bridge owner)
+          (with-cell-stop ((start-fake-extension port (lambda (command)
+                                                        (declare (ignore command))
+                                                        (values t "brave one"))
+                                           :secret secret :origin +fake-origin+
+                                           :instance "b1" :browser "brave"))
+            (with-cell-stop ((start-fake-extension port (lambda (command)
+                                                          (declare (ignore command))
+                                                          (values t "brave two"))
+                                             :secret secret :origin +fake-origin+
+                                             :instance "b2" :browser "brave"))
+              (is (equal "brave two" (chrome::bridge-send relay "tab.list" nil :timeout 10
+                                                           :browser "brave" :profile "b2")))
+              (is (chrome::bridge-p chrome::*bridge*))
+              (is (await () (eql 2 (chrome::profile-count chrome::*bridge*)))))))))))
+
+(deftest chrome-cell-relay-retries-a-send-once-when-takeover-was-lost ()
+  ;; The owner drops the connection mid-command and another process still holds
+  ;; the port, so takeover fails: the relay retries POST /command once against
+  ;; the new owner.
+  (with-saved-globals ((chrome::*reclaim-seconds* 600)
+                       (chrome::*long-poll-seconds* 0.5)
+                       (chrome::*profile-quiet-seconds* 2))
+    (let ((port nil)
+          (fails 0))
+      (with-owner (port owner)
+        (with-relay (relay port (chrome::bridge-secret owner))
+          (with-cell-stop ((owner-extension port owner #'echo-handler))
+            (with-stubbed-fdefinition (nlk:http (method url &rest args)
+                                        (if (and (eq method :post) (search "/command" url) (zerop fails))
+                                            (progn (incf fails) (error 'usocket:connection-reset-error))
+                                            (apply original method url args)))
+              (is (equal "tab.list"
+                         (nlk:json-value (chrome::bridge-send relay "tab.list" nil :timeout 5)
+                                         :text "action")))
+              (is (eql 1 fails) "the first POST broke and the retry succeeded")
+              (is (eq chrome::*bridge* relay) "takeover was lost, the relay stays relaying"))))))))
+
+(deftest chrome-cell-relay-owner-is-one-authenticated-status-get ()
+  ;; RELAY-OWNER asks once, GET /status with the Bearer secret, and reads the
+  ;; protocol-2 AUTHORIZED flag; no extra POST probe on a current owner.
+  (let ((port nil))
+    (with-owner (port owner)
+      (let ((calls '()))
+        (with-stubbed-fdefinition (nlk:http (method url &rest args)
+                                    (push (cons method url) calls)
+                                    (apply original method url args))
+          (with-relay (relay port (chrome::bridge-secret owner))
+            (multiple-value-bind (status accepted) (chrome::relay-owner relay)
+              (is (hash-table-p status))
+              (is accepted "this home's secret is accepted")
+              (is (eql 2 (nlk:json-value status :integer "protocol")))
+              (is (eql 1 (count :get calls :key #'car)) "one GET /status")
+              (is (zerop (count :post calls :key #'car)) "no POST probe")))))
+      (let ((relay (chrome::open-bridge :port port :secret (chrome::make-bridge-secret))))
+        (nlk:with-cleanup ((chrome::stop-bridge relay))
+          (multiple-value-bind (status accepted) (chrome::relay-owner relay)
+            (is (hash-table-p status))
+            (is (not accepted) "another secret is not accepted")))))))
+
+(deftest chrome-cell-relay-owner-without-routing-capabilities-fails-loudly ()
+  ;; A newer relay talking to an older owner (no capabilities in /status) must
+  ;; refuse a non-default browser or any profile instead of running the wrong
+  ;; target silently.
+  (let ((relay (chrome::%make-relay :port 17318 :secret (chrome::make-bridge-secret)
+                                    :browser "brave"))
+        (old (nlk:json-object "browser" "chrome" "protocol" 1)))
+    (is (null (chrome::check-relay-target relay old "tab.list" "chrome" nil)))
+    (is-present (condition (signals-error chrome:chrome-command-failed
+                             (chrome::check-relay-target relay old "tab.list" "brave" nil)))
+      "non-default browser on an old owner"
+      (is (search "older build" (princ-to-string condition))))
+    (is-present (condition (signals-error chrome:chrome-command-failed
+                             (chrome::check-relay-target relay old "tab.list" "chrome" "p1")))
+      "a profile target on an old owner"
+      (is (search "profile routing" (princ-to-string condition))))))
+
+(deftest chrome-cell-relay-set-browser-carries-across-takeover ()
+  ;; SET-BRIDGE-BROWSER on a relay switches its preferred browser, and a later
+  ;; takeover starts the local bridge on that switched browser.
+  (with-saved-globals ((chrome::*reclaim-seconds* 0.1))
+    (let ((port nil)
+          (secret (chrome::make-bridge-secret)))
+      (with-owner (port owner :secret secret)
+        (with-relay (relay port secret :browser "chrome")
+          (is (equal "brave" (chrome::set-bridge-browser relay "brave")))
+          (is (equal "brave" (chrome::preferred-browser relay)))
+          (chrome::stop-bridge owner)
+          (is (await (:timeout 5) (not (chrome::relay-p chrome::*bridge*))))
+          (is (chrome::bridge-p chrome::*bridge*) "takeover replaced the relay")
+          (is (equal "brave" (chrome::bridge-browser chrome::*bridge*)) "switched browser survived takeover"))))))
+
+(deftest chrome-cell-relay-in-flight-reset-takes-over-and-retries ()
+  ;; The owner's connection drops mid-exchange: relay-send treats it as a
+  ;; transport error, takes the port over itself and sends the command through
+  ;; the new local bridge, keeping the browser and profile it carried.
+  (with-saved-globals ((chrome::*reclaim-seconds* 600)
+                       (chrome::*long-poll-seconds* 0.3)
+                       (chrome::*profile-quiet-seconds* 2))
+    (let ((port nil)
+          (secret (chrome::make-bridge-secret))
+          (fails 0))
+      (with-owner (port owner :secret secret)
+        (with-relay (relay port secret :browser "brave")
+          (chrome::stop-bridge owner)
+          (with-cell-stop ((start-fake-extension port (lambda (command)
+                                                       (declare (ignore command))
+                                                       (values t "after takeover"))
+                                          :secret secret :origin +fake-origin+
+                                          :instance "p1" :browser "brave"))
+            (with-stubbed-fdefinition (nlk:http (method url &rest args)
+                                        (if (and (eq method :post) (search "/command" url)
+                                                 (zerop fails))
+                                            (progn (incf fails)
+                                                   (error 'usocket:connection-reset-error))
+                                            (apply original method url args)))
+              (is (equal "after takeover"
+                         (chrome::bridge-send relay "tab.list" nil :timeout 10
+                                              :browser "brave" :profile "p1")))
+              (is (eql 1 fails))
+              (is (chrome::bridge-p chrome::*bridge*))
+              (is (not (chrome::relay-p chrome::*bridge*))))))))))

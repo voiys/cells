@@ -21,7 +21,7 @@
   (:export
    ;; model-facing vocabulary (see the primer in cell.lisp)
    #:send #:snapshot #:inspect #:click #:type #:fill #:key #:navigate #:wait-for
-   #:evaluate #:screenshot #:tabs #:status
+   #:evaluate #:screenshot #:tabs #:status #:use
    ;; conditions
    #:chrome-error #:chrome-offline #:chrome-timeout #:chrome-command-failed))
 

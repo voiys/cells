@@ -63,19 +63,40 @@ numbers and strings ride as they are."
   ;; on everything, the session's tab group on page.* and on
   ;; tab.new/tab.group.
   ;; CALL-ACTION's own keys never ride the wire; :target's wire name is not its camelCase.
-  (loop for (key value) on (remove-keys plist :session-id :timeout :background :limit) by #'cddr
+  (loop for (key value) on (remove-keys plist :session-id :timeout :background :limit
+                                           :browser :profile)
+          by #'cddr
         unless (null value)
           do (setf (gethash (if (eq key :target) "targetId" (camel-case key)) object)
                    (wire-value value)))
   (setf (gethash "foreground" object) (if foreground t :false))
   (when session-id
-    (setf (gethash "sessionKey" object) (format nil "session:~a" session-id))
+    (setf (gethash "sessionKey" object) (session-key-for session-id))
     (when (uiop:string-prefix-p "page." action)
       (setf (gethash "sessionGroupTitle" object) (format nil "Nodecode: ~a" session-id)
             (gethash "joinSessionGroup" object) t))
     (when (member action '("tab.new" "tab.group") :test #'string=)
       (setf (gethash "groupTitle" object) (format nil "Nodecode: ~a" session-id))))
   object)
+
+;;; --- per-home scoping for extension automation keys ----------------------
+;;; The extension keys its automation tab and tab group on sessionKey, and
+;;; one browser profile serves every nodecode home on this machine: scope
+;;; those keys by a digest of this home, so two homes' sessions and doctors
+;;; never share a tab.
+
+(defun home-scope ()
+  "A short stable digest of this home's directory, scoping extension keys."
+  (let ((home (ignore-errors (namestring (truename (nlk:home))))))
+    (subseq (nlk:sha256-text (or home "home")) 0 8)))
+
+(defun session-key-for (session-id)
+  "The extension sessionKey for SESSION-ID in this home."
+  (format nil "session:~a:~a" (home-scope) session-id))
+
+(defun doctor-session-key ()
+  "A fresh per-home sessionKey for one /chrome doctor run."
+  (format nil "doctor:~a:~a" (home-scope) (nlk:make-durable-id "doctor")))
 
 ;;; --- a session's background default --------------------------------------
 ;;; /chrome background on|off writes one session-state row; without it, the
@@ -95,22 +116,102 @@ numbers and strings ride as they are."
 (defun set-session-background (session-id background)
   (nlk:session-state-put session-id +background-key+ (if background "true" "false")))
 
+;;; --- a session's browser/profile target -----------------------------------
+;;; /chrome browser and /chrome profile write chrome:browser / chrome:profile
+;;; rows; chrome:use sets them from EVAL. Absent clears back to the home's
+;;; chrome section (*BROWSER* / *PROFILE*).
+
+(defparameter +browser-key+ "chrome:browser")
+(defparameter +profile-key+ "chrome:profile")
+
+(defun session-state-string (session-id key)
+  "SESSION-ID's stored string row KEY, or NIL when absent."
+  (let ((row (and (stringp session-id) (nlk:store-open-p)
+                  (nlk:session-state-get session-id key))))
+    (when row
+      (let ((decoded (ignore-errors (nlk:decode-json row))))
+        (cond ((stringp decoded) decoded)
+              ((and (stringp row) (not (uiop:string-prefix-p "\"" (string-trim " " row))))
+               row))))))
+
+(defun set-session-state-string (session-id key value)
+  "Store VALUE (a string) as SESSION-ID's row KEY; NIL deletes the row."
+  (when (stringp session-id)
+    (if value
+        (nlk:session-state-put session-id key (nlk:encode-json-object value) :history nil)
+        (when (nlk:store-open-p)
+          (nlk:session-state-delete session-id key :history nil)))))
+
+(defun session-target-browser (&optional (session-id nlk:*scribe-session-id*))
+  "SESSION-ID's chrome:browser override, or NIL when it inherits."
+  (let ((text (session-state-string session-id +browser-key+)))
+    (when (stringp text)
+      (let ((trimmed (string-downcase
+                      (string-trim '(#\Space #\Tab #\Newline #\Return) text))))
+        (when (plusp (length trimmed)) trimmed)))))
+
+(defun session-target-profile (&optional (session-id nlk:*scribe-session-id*))
+  "SESSION-ID's chrome:profile override, or NIL when it inherits."
+  (normalize-profile (session-state-string session-id +profile-key+)))
+
+(defun set-session-browser (session-id value)
+  "Set SESSION-ID's browser override to VALUE; NIL clears it."
+  (let ((id (and (stringp value)
+                 (string-downcase (string-trim '(#\Space #\Tab #\Newline #\Return) value)))))
+    (set-session-state-string session-id +browser-key+ (and id (plusp (length id)) id))))
+
+(defun set-session-profile (session-id value)
+  "Set SESSION-ID's profile override to VALUE; NIL clears it."
+  (set-session-state-string session-id +profile-key+ (normalize-profile value)))
+
+(defun resolve-target-browser (plist session-id)
+  "The browser id for a call: explicit :browser > session override > *BROWSER*."
+  (normalize-browser (or (getf plist :browser)
+                         (session-target-browser session-id)
+                         *browser*)))
+
+(defun resolve-target-profile (plist session-id)
+  "The profile instance for a call: explicit :profile > session override > *PROFILE*."
+  (normalize-profile (or (getf plist :profile)
+                         (session-target-profile session-id)
+                         *profile*)))
+
+(defun use (&key (browser nil browser-p) (profile nil profile-p)
+              &aux (session-id nlk:*scribe-session-id*))
+  "Target BROWSER and/or PROFILE for this session's Chrome actions; passing
+NIL for one clears that override. Returns the session's target as text."
+  (unless (and (stringp session-id) (nlk:store-open-p))
+    (error "chrome:use needs a bound session and an open store (session ~s)" session-id))
+  (when browser-p (set-session-browser session-id browser))
+  (when profile-p (set-session-profile session-id profile))
+  (format nil "Chrome target for this session: ~a~@[ (profile ~a)~]~@[ (browser override)~]~@[ (profile override)~]"
+          (resolve-target-browser nil session-id)
+          (resolve-target-profile nil session-id)
+          (and (session-target-browser session-id) t)
+          (and (session-target-profile session-id) t)))
+
 ;;; --- the chokepoint -------------------------------------------------------
 
 (defun call-action (action plist)
   "Map, send; return the decoded result."
-  ;; PLIST may carry :SESSION-ID, :TIMEOUT (seconds) and :BACKGROUND; an
+  ;; PLIST may carry :SESSION-ID, :TIMEOUT (seconds), :BACKGROUND, :BROWSER
+  ;; and :PROFILE; :BROWSER/:PROFILE never ride the extension params but pick
+  ;; the poller: explicit > session override > *BROWSER*/*PROFILE*. An
   ;; unstated :BACKGROUND takes the session's default.
   (check-type action string)
   (let* ((session-id (or (getf plist :session-id) nlk:*scribe-session-id*))
          (background (if (member :background plist)
                          (getf plist :background)
-                         (session-background session-id))))
-    (bridge-send *bridge* action
-                 (wire-params action plist
-                              :session-id session-id
-                              :foreground (not background))
-                 :timeout (or (getf plist :timeout) *send-timeout-seconds*))))
+                         (session-background session-id)))
+         (browser (resolve-target-browser plist session-id))
+         (profile (resolve-target-profile plist session-id)))
+    (apply #'bridge-send *bridge* action
+           (wire-params action plist
+                        :session-id session-id
+                        :foreground (not background))
+           :timeout (or (getf plist :timeout) *send-timeout-seconds*)
+           :browser browser
+           (if profile (list :profile profile) '()))))
 
 (defun json-text (value &optional (limit *send-text-limit*))
   (clip (nlk:pretty-json value) limit))
@@ -260,6 +361,10 @@ real input layer. :snapshot t returns a fresh snapshot after the click."
       (t (error 'chrome-command-failed :action "page.screenshot"
                                        :detail "screenshot returned no dataUrl")))))
 
+(defun foreign-client-note (name)
+  "A status warning when NAME is another extension polling the bridge port."
+  (and name (format nil "another extension '~a' is polling the port too" name)))
+
 (defun status (&key (session-id nlk:*scribe-session-id*) &aux (bridge (live-bridge)))
   "Bridge, extension and this session's background default, as text."
   (with-output-to-string (out)
@@ -272,8 +377,7 @@ real input layer. :snapshot t returns a fresh snapshot after the click."
            (accepted
             (let* ((seen (and owner (nlk:json-value owner :number "lastSeenAt")))
                    (age (and seen (- (get-universal-time) seen)))
-                   (profiles (status-profiles owner))
-                   (ours (profiles-of-browser profiles (preferred-browser bridge))))
+                   (profiles (status-profiles owner)))
               (format out "bridge: ~a, served by another process; this one relays to it ~
                            (advertising extension ~a; browser ~a)~%extension: ~a~%"
                       (bridge-url bridge) (or (and owner (nlk:json-value owner :text "version")) "?")
@@ -287,7 +391,10 @@ real input layer. :snapshot t returns a fresh snapshot after the click."
                                (format nil "never polled: ~a"
                                        (diagnosis-next-step (browser-diagnosis chosen))))
                               ((nlk:json-value owner :boolean "connected")
-                               (let ((warnings (connected-warnings chosen)))
+                               (let ((warnings (append (connected-warnings chosen)
+                                                       (when (nlk:json-value owner :text "foreignClient")
+                                                         (list (foreign-client-note
+                                                                (nlk:json-value owner :text "foreignClient")))))))
                                  (if warnings
                                      (format nil "connected (~a, last poll ~ds ago)~@[; ~{~a~^; ~}~]"
                                              (or (nlk:json-value owner :text "clientName") "unnamed")
@@ -315,7 +422,10 @@ real input layer. :snapshot t returns a fresh snapshot after the click."
                           (format nil "never polled: ~a"
                                   (diagnosis-next-step (browser-diagnosis chosen))))
                          ((bridge-connected-p bridge)
-                          (let ((warnings (connected-warnings chosen)))
+                          (let ((warnings (append (connected-warnings chosen)
+                                                  (when (foreign-polling-p bridge)
+                                                    (list (foreign-client-note
+                                                           (bridge-foreign-name bridge)))))))
                             (if warnings
                                 (format nil "connected (~a, last poll ~ds ago)~@[; ~{~a~^; ~}~]"
                                         (or (bridge-client-name bridge) "unnamed")
@@ -324,5 +434,11 @@ real input layer. :snapshot t returns a fresh snapshot after the click."
                                                        (bridge-client-name bridge) age))))
                          (t (format nil "not polling (last seen ~ds ago): ~a" age
                                     (diagnosis-next-step (browser-diagnosis chosen))))))))))
-    (format out "session ~a: background ~:[off~;on~]"
-            (or session-id "none bound") (session-background session-id))))
+    (format out "session ~a: background ~:[off~;on~]; target ~a~@[ profile ~a~]"
+            (or session-id "none bound") (session-background session-id)
+            (if (stringp session-id)
+                (resolve-target-browser nil session-id)
+                (normalize-browser *browser*))
+            (if (stringp session-id)
+                (resolve-target-profile nil session-id)
+                (normalize-profile *profile*)))))
