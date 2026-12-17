@@ -117,18 +117,18 @@ ResultSettle(s) ==
   /\ UNCHANGED <<now, stopping, pGen, sTarget, sAssigned, sDeliveredWithCount>>
 
 \* bridge.lisp:%settle-pending from bridge-send timeout/unwind (atomic under
-\* bridge-lock): settles an unsettled queued/delivered pending as an error. If
-\* /result or stop-bridge already settled it this action cannot fire.
+\* bridge-lock): settles an unsettled queued/delivered pending as an error
+\* WITHOUT refreshing pSeen, so a crashed poller is not kept falsely alive.
+\* If /result or stop-bridge already settled it this action cannot fire.
 TimeoutSettle(s) ==
   /\ sState[s] \in {"queued", "delivered"}
   /\ LET p == sAssigned[s] IN
      /\ IF sState[s] = "delivered"
-        THEN /\ pSeen' = [pSeen EXCEPT ![p] = now]
-             /\ pInFlight' = [pInFlight EXCEPT ![p] = @ - 1]
-        ELSE /\ UNCHANGED <<pSeen, pInFlight>>
+        THEN /\ pInFlight' = [pInFlight EXCEPT ![p] = @ - 1]
+        ELSE /\ UNCHANGED pInFlight
   /\ sState' = [sState EXCEPT ![s] = "settled_err"]
   /\ sSettleCount' = [sSettleCount EXCEPT ![s] = @ + 1]
-  /\ UNCHANGED <<now, stopping, pGen, sTarget, sAssigned, sDeliveredWithCount>>
+  /\ UNCHANGED <<now, stopping, pSeen, pGen, sTarget, sAssigned, sDeliveredWithCount>>
 
 \* bridge.lisp:stop-bridge atomic settle under bridge-lock
 StopBridge ==

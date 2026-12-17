@@ -140,7 +140,7 @@ settings and the registry restored on unwind."
         (is (every (lambda (entry)
                      (let ((key (second entry)))
                        (and (stringp key)
-                            (uiop:string-prefix-p (format nil "doctor:~a:" (chrome::%home-scope-digest)) key))))
+                            (uiop:string-prefix-p (format nil "doctor:~a:" (chrome::home-scope)) key))))
                    sent))
         (is (= 1 (length (remove-duplicates (mapcar #'second sent) :test #'string=))))
         (is (equal (format nil "http://127.0.0.1:~d/status" port) (third (second sent))))
@@ -452,8 +452,12 @@ settings and the registry restored on unwind."
                 (status (chrome:status :session-id sid)))
             (is (search "extension connected (the extension is loaded in Brave, not Google Chrome" line))
             (is (search "run /chrome browser brave" status))
-            (is (search "extension: connected (Nodecode Chrome Connector fake" status))))
-        ;; Polling, but the profile prefs carry an older connector version.
+            (is (search "extension: connected (Nodecode Chrome Connector fake" status)))))
+      ;; Polling, but the profile prefs carry an older connector version.
+      (with-fake-extension (port (lambda (command) (declare (ignore command))
+                                   (values t (nlk:json-object "tabs" #())))
+                            :instance "ch1" :browser "chromium")
+        (is (await () (chrome::profiles-of-browser (chrome::live-profiles chrome::*bridge*) "chromium")))
         (with-saved-globals ((chrome::*browser* "chromium")
                              (chrome::*extension-profile-status*
                               (profile-status-stub '(("chromium" . (:state :enabled
@@ -622,7 +626,7 @@ settings and the registry restored on unwind."
     (with-chrome-port (port)
       (with-saved-globals ((chrome::*config-read* (lambda (path) (declare (ignore path)) saved))
                            (chrome::*config-write* (lambda (path value)
-                                                     (declare (ignore path value))
+                                                     (declare (ignore path))
                                                      (setf saved value))))
         (with-cell-stop ((chrome-start "background" t))
           ;; Nothing set: the session follows the home choice.
@@ -665,6 +669,16 @@ settings and the registry restored on unwind."
             (is (search "Chrome profile: auto" text))
             (is (search "home" text)))
           (is (null (chrome::session-target-profile sid)))
+          ;; /chrome profile validates against whitespace and length.
+          (is (search "without spaces" (slash-chrome "profile a b" sid)))
+          (is (null (chrome::session-target-profile sid)) "invalid profile with space not saved")
+          (is (search "too long" (slash-chrome (format nil "profile ~a" (make-string 129 :initial-element #\x)) sid)))
+          (is (null (chrome::session-target-profile sid)) "oversized profile not saved")
+          ;; session-target-text follows *browser*, never drifting to disk config.
+          (let ((saved "vivaldi"))
+            (with-saved-globals ((chrome::*browser* "brave")
+                                 (chrome::*config-read* (lambda (path) (declare (ignore path)) saved)))
+              (is (search "browser Brave (home)" (chrome::session-target-text sid)))))
           ;; No session bound: profile acts on a session like background does.
           (is (search "No session bound" (slash-chrome "profile p-4" nil)))
           (is (search "No session bound" (slash-chrome "profile auto" nil))))))))
@@ -693,8 +707,9 @@ settings and the registry restored on unwind."
            (manifest (merge-pathnames "manifest.json" folder))
            (worker (merge-pathnames "service_worker.js" folder))
            (vendored (chrome::vendored-extension-version))
-           (lock-path (nlk:folder-lock-path (chrome::connector-home))))
+           (lock-path (nlk:folder-lock-path (chrome::extension-directory))))
       (is (equal (namestring dir) (namestring (chrome::connector-home))))
+      (is (uiop:string-prefix-p (namestring (truename dir)) (namestring lock-path)) "connector lock sits inside the connector home, never its parent")
       (is (eql -1 (chrome::version-compare "0.15.51.7" "0.15.51.10")) "semver compares components as numbers, not text")
       (is (eql 0 (chrome::version-compare "1.2" "1.2.0")) "missing components count as zero")
       (is (eql 1 (chrome::version-compare "2.0" "1.9.9")))
@@ -758,7 +773,7 @@ settings and the registry restored on unwind."
             (got nil)
             (waiting (bt2:make-semaphore :name "chrome-token-waiting"))
             (thread nil)
-            (lock-path (nlk:folder-lock-path (chrome::connector-home))))
+            (lock-path (nlk:folder-lock-path (chrome::extension-directory))))
         (ensure-directories-exist lock-path)
         (with-folder-lock-holder (lock-path)
           (setf thread (nlk:spawn "chrome-token-waiter"

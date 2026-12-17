@@ -17,25 +17,27 @@ EXTENDS Naturals, TLC
 
 Homes == {1, 2, 3}
 Relays == {2, 3}
-TerminalPc == {"done_ok", "done_offline"}
+TerminalPc == {"done_ok", "done_offline", "done_incompatible"}
 
 VARIABLES
-  owner,          \* 0 (port free) | 1 | 2 | 3
-  role,           \* h -> "owner" | "relay" | "down"
-  relayStopping,  \* h -> BOOLEAN (watch-port superseded h's old relay ref)
-  callerPc,       \* "idle" | "read" | "retry" | "done_ok" | "done_offline"
-  callerRefKind,  \* "none" | "relay" | "bridge" (what home 2's caller read)
-  callerReadOwner,\* owner seen when the caller captured its ref
-  retryCount,     \* number of POST /command retries (target: at most 1)
-  servedBy        \* "none" | "current_owner" | "local_bridge" | "retry_owner"
+  owner,             \* 0 (port free) | 1 | 2 | 3
+  role,              \* h -> "owner" | "relay" | "down"
+  relayStopping,     \* h -> BOOLEAN (watch-port superseded h's old relay ref)
+  owner3Compatible,  \* BOOLEAN: whether home 3 advertises the needed routing capability
+  callerPc,          \* "idle" | "read" | "retry" | "done_ok" | "done_offline" | "done_incompatible"
+  callerRefKind,     \* "none" | "relay" | "bridge" (what home 2's caller read)
+  callerReadOwner,   \* owner seen when the caller captured its ref
+  retryCount,        \* number of POST /command retries (target: at most 1)
+  servedBy           \* "none" | "current_owner" | "local_bridge" | "retry_owner"
 
-vars == <<owner, role, relayStopping, callerPc, callerRefKind, callerReadOwner,
-          retryCount, servedBy>>
+vars == <<owner, role, relayStopping, owner3Compatible, callerPc, callerRefKind,
+          callerReadOwner, retryCount, servedBy>>
 
 Init ==
   /\ owner = 1
   /\ role = [h \in Homes |-> IF h = 1 THEN "owner" ELSE "relay"]
   /\ relayStopping = [h \in Homes |-> FALSE]
+  /\ owner3Compatible \in BOOLEAN
   /\ callerPc = "idle"
   /\ callerRefKind = "none"
   /\ callerReadOwner = 0
@@ -49,8 +51,8 @@ OwnerStops ==
   /\ callerPc \notin TerminalPc
   /\ owner' = 0
   /\ role' = [role EXCEPT ![1] = "down"]
-  /\ UNCHANGED <<relayStopping, callerPc, callerRefKind, callerReadOwner,
-                 retryCount, servedBy>>
+  /\ UNCHANGED <<relayStopping, owner3Compatible, callerPc, callerRefKind,
+                 callerReadOwner, retryCount, servedBy>>
 
 \* One of the remaining relays binds the freed port. Its old relay ref becomes
 \* stopping-p; the loser stays a relay (possibly routing to the winner).
@@ -62,7 +64,8 @@ TakeOver(h) ==
   /\ owner' = h
   /\ role' = [role EXCEPT ![h] = "owner"]
   /\ relayStopping' = [relayStopping EXCEPT ![h] = TRUE]
-  /\ UNCHANGED <<callerPc, callerRefKind, callerReadOwner, retryCount, servedBy>>
+  /\ UNCHANGED <<owner3Compatible, callerPc, callerRefKind, callerReadOwner,
+                 retryCount, servedBy>>
 
 \* surface.lisp:call-action reads *bridge* without the lock. Home 2 captures
 \* either the relay ref (with its current owner) or, if it already owns the
@@ -72,37 +75,46 @@ CallerRead ==
   /\ callerPc' = "read"
   /\ callerRefKind' = IF role[2] = "owner" THEN "bridge" ELSE "relay"
   /\ callerReadOwner' = owner
-  /\ UNCHANGED <<owner, role, relayStopping, retryCount, servedBy>>
+  /\ UNCHANGED <<owner, role, relayStopping, owner3Compatible, retryCount, servedBy>>
 
 \* relay-send first attempt:
 \*   - home 2 owns the port now: *bridge* is a live bridge, so a captured old
 \*     relay ref that is stopping-p forwards locally (also covers a fresh ref);
-\*   - the cached owner is still the live owner: normal delivery;
+\*   - the cached owner is still the live owner: normal delivery (owner 1 is
+\*     assumed compatible; if owner 3 already held the port, check its caps);
 \*   - cached owner changed or is gone: connection error -> one retry.
 CallerSend ==
   /\ callerPc = "read"
   /\ LET localBridge == role[2] = "owner"
          connected == owner /= 0 /\ callerReadOwner = owner
+         compat == owner /= 3 \/ owner3Compatible
      IN
-     /\ callerPc' = IF localBridge \/ connected THEN "done_ok" ELSE "retry"
+     /\ callerPc' = IF localBridge THEN "done_ok"
+                    ELSE IF connected /\ compat THEN "done_ok"
+                    ELSE IF connected /\ ~compat THEN "done_incompatible"
+                    ELSE "retry"
      /\ servedBy' = IF localBridge THEN "local_bridge"
-                    ELSE IF connected THEN "current_owner"
+                    ELSE IF connected /\ compat THEN "current_owner"
                     ELSE "none"
-     /\ UNCHANGED <<owner, role, relayStopping, callerRefKind, callerReadOwner,
-                    retryCount>>
+     /\ UNCHANGED <<owner, role, relayStopping, owner3Compatible, callerRefKind,
+                    callerReadOwner, retryCount>>
 
-\* relay-send retry: exactly one POST /command retry against the current owner
-\* (home 3 won the race, or home 2 itself). With no owner it surfaces offline.
+\* relay-send retry: re-checks the new owner's capabilities before sending the
+\* single POST /command retry. An incompatible new owner fails loudly without
+\* delivery; no owner surfaces offline.
 CallerRetry ==
   /\ callerPc = "retry"
   /\ retryCount = 0
   /\ retryCount' = 1
-  /\ IF owner /= 0
-     THEN /\ callerPc' = "done_ok"
-          /\ servedBy' = "retry_owner"
-     ELSE /\ callerPc' = "done_offline"
+  /\ IF owner = 0
+     THEN /\ callerPc' = "done_offline"
           /\ servedBy' = "none"
-  /\ UNCHANGED <<owner, role, relayStopping, callerRefKind, callerReadOwner>>
+     ELSE IF owner = 3 /\ ~owner3Compatible
+     THEN /\ callerPc' = "done_incompatible"
+          /\ servedBy' = "none"
+     ELSE /\ callerPc' = "done_ok"
+          /\ servedBy' = "retry_owner"
+  /\ UNCHANGED <<owner, role, relayStopping, owner3Compatible, callerRefKind, callerReadOwner>>
 
 Next ==
   \/ OwnerStops
@@ -117,7 +129,8 @@ TypeOK ==
   /\ owner \in {0, 1, 2, 3}
   /\ \A h \in Homes : role[h] \in {"owner", "relay", "down"}
   /\ \A h \in Homes : relayStopping[h] \in BOOLEAN
-  /\ callerPc \in {"idle", "read", "retry", "done_ok", "done_offline"}
+  /\ owner3Compatible \in BOOLEAN
+  /\ callerPc \in {"idle", "read", "retry", "done_ok", "done_offline", "done_incompatible"}
   /\ callerRefKind \in {"none", "relay", "bridge"}
   /\ callerReadOwner \in {0, 1, 2, 3}
   /\ retryCount \in {0, 1}
@@ -133,8 +146,12 @@ NoSpuriousOffline == (callerPc = "done_offline") => (owner = 0)
 \* Every terminal success was served by a live owner/bridge.
 DoneImpliesLiveOwner == (callerPc = "done_ok") => (owner /= 0)
 
-\* The explicit retry witness: a retried command reached a live new owner.
+\* The explicit retry witness: a retried command reached a live compatible owner.
 RetryDelivers ==
   (callerPc = "done_ok" /\ servedBy = "retry_owner") =>
-    (retryCount = 1 /\ owner /= 0)
+    (retryCount = 1 /\ owner /= 0 /\ (owner /= 3 \/ owner3Compatible))
+
+\* An incompatible new owner never receives a silently misrouted command.
+RetryNeverRunsOnIncompatibleOwner ==
+  (callerPc = "done_ok") => (owner /= 3 \/ owner3Compatible)
 ====

@@ -26,11 +26,6 @@
 (defparameter *doctor-timeout-seconds* 10
   "Per-probe wait in /chrome doctor (pi-chrome's 10 s). Tests shorten it.")
 
-(defvar *profile* nil
-  "The Chrome profile (extension instance id) commands target by default, from
-the config's chrome.profile setting at start; NIL means any single live profile
-of the browser.")
-
 ;;; --- the manual -----------------------------------------------------------
 ;;; (help :chrome) answers it while the cell runs; a request carries the one
 ;;; line the :HELP clause below gives, never this text. Vocabulary here is the
@@ -86,76 +81,6 @@ Rules:
 
 (defparameter *config-write* #'nle:config-set
   "The writer this cell uses to remember the chosen browser; tests watch it here.")
-
-;;; --- per-session browser/profile targets -----------------------------------
-;; SURFACE publishes these; the guarded definitions below keep the contract
-;; when an older surface is loaded beside this cell.
-
-(defun %normalize-profile-value (value)
-  "Profile instance id VALUE trimmed, or NIL for blank or non-string VALUE."
-  (let ((text (and (stringp value)
-                   (string-trim '(#\Space #\Tab #\Newline #\Return) value))))
-    (when (and text (plusp (length text))) text)))
-
-(defun %session-state-string (session-id key)
-  (let ((row (and (stringp session-id) (nlk:store-open-p)
-                  (nlk:session-state-get session-id key))))
-    (when row
-      (let ((decoded (ignore-errors (nlk:decode-json row))))
-        (cond ((stringp decoded) decoded)
-              ((and (stringp row)
-                    (not (uiop:string-prefix-p "\"" (string-trim " " row))))
-               row))))))
-
-(defun %set-session-state-string (session-id key value)
-  (when (stringp session-id)
-    (if value
-        (nlk:session-state-put session-id key (nlk:encode-json-object value) :history nil)
-        (when (nlk:store-open-p)
-          (nlk:session-state-delete session-id key :history nil)))))
-
-(defun %session-browser-value (session-id)
-  (let ((text (%session-state-string session-id "chrome:browser")))
-    (when (stringp text)
-      (let ((trimmed (string-downcase
-                      (string-trim '(#\Space #\Tab #\Newline #\Return) text))))
-        (when (plusp (length trimmed)) trimmed)))))
-
-(defun %home-scope-digest ()
-  "A short stable digest of this home's directory."
-  (subseq (nlk:sha256-text (or (ignore-errors (namestring (truename (nlk:home))))
-                               "home"))
-          0 8))
-
-(eval-when (:compile-toplevel :load-toplevel :execute)
-  (unless (fboundp 'session-target-browser)
-    (defun session-target-browser (&optional (session-id nlk:*scribe-session-id*))
-      "SESSION-ID's chrome:browser override, or NIL when it inherits."
-      (%session-browser-value session-id)))
-  (unless (fboundp 'session-target-profile)
-    (defun session-target-profile (&optional (session-id nlk:*scribe-session-id*))
-      "SESSION-ID's chrome:profile override, or NIL when it inherits."
-      (%normalize-profile-value (%session-state-string session-id "chrome:profile"))))
-  (unless (fboundp 'set-session-browser)
-    (defun set-session-browser (session-id value)
-      "Set SESSION-ID's browser override to VALUE; NIL clears it."
-      (let ((id (and (stringp value)
-                     (string-downcase
-                      (string-trim '(#\Space #\Tab #\Newline #\Return) value)))))
-        (%set-session-state-string session-id "chrome:browser"
-                                   (and id (plusp (length id)) id)))))
-  (unless (fboundp 'set-session-profile)
-    (defun set-session-profile (session-id value)
-      "Set SESSION-ID's profile override to VALUE; NIL clears it."
-      (%set-session-state-string session-id "chrome:profile"
-                                 (%normalize-profile-value value)))))
-
-(eval-when (:compile-toplevel :load-toplevel :execute)
-  (unless (fboundp 'doctor-session-key)
-    (defun doctor-session-key ()
-      "A fresh sessionKey for one /chrome doctor run, scoped to this home so two
-homes' doctors (or two runs in one home) never share automation tabs."
-      (format nil "doctor:~a:~a" (%home-scope-digest) (nlk:make-durable-id "doctor")))))
 
 (defun browser-ids ()
   (mapcar (lambda (entry) (getf entry :id)) *chromium-browsers*))
@@ -502,13 +427,14 @@ rename: a reader sees the old file or the new one, never a partial write."
 folder lock beside it serializes processes.")
 
 (defun with-connector-lock (thunk)
-  "Run THUNK holding the connector lock and the machine-shared connector
-home's folder lock, so the extension copy and its secret are written by one
-thread of one process at a time."
-  (let ((home (connector-home)))
+  "Run THUNK holding the connector lock and the machine-shared extension
+folder's lock, so the extension copy and its secret are written by one thread
+of one process at a time."
+  (let ((home (connector-home))
+        (folder (extension-directory)))
     (ensure-directories-exist (merge-pathnames "x" home))
     (bt2:with-lock-held (*connector-lock*)
-      (nlk:with-folder-lock (home)
+      (nlk:with-folder-lock (folder)
         (funcall thunk)))))
 
 (defun install-extension (&aux (source (shipped-extension-directory))
@@ -885,22 +811,21 @@ when unreadable; tests stub this seam.")
   (remove nil (list (profile-version-warning browser)
                     (browser-polling-warning browser))))
 
-(eval-when (:compile-toplevel :load-toplevel :execute)
-  (unless (fboundp 'foreign-client-note)
-    (defun foreign-client-note (name)
-      "A status warning when NAME is another extension polling the bridge port."
-      (and name (format nil "another extension '~a' is polling the port too" name)))))
-
-(defun owner-foreign-warning (owner)
-  "A warning when OWNER's /status names another extension polling its port."
-  (nlk:when-let (name (and owner (nlk:json-value owner :text "foreignClient")))
-    (list (foreign-client-note name))))
+(defun owner-foreign-warnings (owner chosen)
+  "Warnings from OWNER's /status for another extension or refused duplicate origin."
+  (append (nlk:when-let (name (and owner (nlk:json-value owner :text "foreignClient")))
+            (list (foreign-client-note name)))
+          (when (owner-foreign-origin-polling-p owner)
+            (list (foreign-origin-note chosen)))))
 
 (defun connection-warnings (bridge chosen)
-  "Warnings for a connected local BRIDGE: profile hints and a foreign poller."
+  "Warnings for a connected local BRIDGE: profile hints, foreign pollers, and
+refused duplicate origins."
   (append (connected-warnings chosen)
           (when (and bridge (foreign-polling-p bridge))
-            (list (foreign-client-note (bridge-foreign-name bridge))))))
+            (list (foreign-client-note (bridge-foreign-name bridge))))
+          (when (and bridge (foreign-origin-polling-p bridge))
+            (list (foreign-origin-note chosen)))))
 
 (defun session-browser-override (session-id)
   "SESSION-ID's chrome:browser override, or NIL when it inherits."
@@ -910,29 +835,19 @@ when unreadable; tests stub this seam.")
   "SESSION-ID's chrome:profile override, or NIL when it inherits."
   (and (stringp session-id) (session-target-profile session-id)))
 
-(defun effective-browser (session-id &optional bridge)
-  "The browser id SESSION-ID's actions target: session override > bridge
-preference > *BROWSER*."
-  (or (session-browser-override session-id)
-      (if bridge (preferred-browser bridge) *browser*)
-      *browser*))
-
-(defun effective-profile (session-id)
-  "The profile instance id SESSION-ID's actions target: session override > *PROFILE*."
-  (or (session-profile-override session-id) *profile*))
-
 (defun session-target-text (session-id)
   "One line naming the browser and profile SESSION-ID's actions target and
 where each choice comes from: this session, the home setting, or auto."
   (let* ((session-browser (session-browser-override session-id))
          (session-profile (session-profile-override session-id))
-         (home-browser (or (chosen-browser) *browser* "chrome"))
+         (home-browser (normalize-browser *browser*))
          (browser (or session-browser home-browser))
          (profile (or session-profile *profile*)))
     (format nil "browser ~a (~a); profile ~a (~a)"
-            (browser-name browser)
+            (or (browser-name browser) (browser-label browser))
             (if session-browser
-                (format nil "this session; home ~a" (browser-name home-browser))
+                (format nil "this session; home ~a"
+                        (or (browser-name home-browser) (browser-label home-browser)))
                 "home")
             (if profile profile "auto")
             (cond (session-profile (if *profile*
@@ -941,26 +856,22 @@ where each choice comes from: this session, the home setting, or auto."
                   (*profile* "home")
                   (t "any live profile of the browser")))))
 
-(defun relay-connected-p (relay)
-  "Whether RELAY's owner accepts this home's secret and reports its extension
-connected."
-  (multiple-value-bind (owner accepted) (relay-owner relay)
-    (and accepted owner (nlk:json-value owner :boolean "connected"))))
-
-(defun foreign-client-name (bridge)
-  "The other extension polling BRIDGE's port (local bridge or relay's owner),
-or NIL."
+(defun bridge-foreign-warnings (bridge &optional (browser *browser*))
+  "Doctor warnings when another extension or duplicate origin hit BRIDGE's port."
   (cond ((bridge-p bridge)
-         (and (foreign-polling-p bridge) (bridge-foreign-name bridge)))
+         (append (when (foreign-polling-p bridge)
+                   (list (format nil "'~a' also polls this port: remove it at ~a"
+                                 (bridge-foreign-name bridge) (extension-page browser))))
+                 (when (foreign-origin-polling-p bridge)
+                   (list (foreign-origin-note browser)))))
         ((relay-p bridge)
          (multiple-value-bind (owner accepted) (relay-owner bridge)
-           (and accepted owner (nlk:json-value owner :text "foreignClient"))))))
-
-(defun foreign-client-warning (bridge &optional (browser *browser*))
-  "A doctor warning when another extension polls the same port, or NIL."
-  (nlk:when-let (name (and bridge (foreign-client-name bridge)))
-    (format nil "'~a' also polls this port: remove it at ~a"
-            name (extension-page browser))))
+           (when (and accepted owner)
+             (append (nlk:when-let (name (nlk:json-value owner :text "foreignClient"))
+                       (list (format nil "'~a' also polls this port: remove it at ~a"
+                                     name (extension-page browser))))
+                     (when (owner-foreign-origin-polling-p owner)
+                       (list (foreign-origin-note browser)))))))))
 
 ;;; --- subcommands: each answers its text -----------------------------------
 
@@ -969,22 +880,32 @@ or NIL."
                                                                  (live-profiles bridge)
                                                                  '())))
   (let* ((chosen (effective-browser session-id bridge))
+         (target-profile (effective-profile session-id))
          (page (extension-page chosen))
-         (mine (profiles-of-browser profiles chosen)))
+         (matches (if target-profile
+                      (matching-profiles profiles chosen target-profile)
+                      (profiles-of-browser profiles chosen))))
     (cond
       ((null bridge) "bridge not running")
-      ((relay-p bridge) (relay-line bridge chosen))
-      ((< 1 (length mine)) (profiles-line mine))
-      ((and (zerop (length mine)) (plusp (length profiles)))
+      ((relay-p bridge) (relay-line bridge chosen target-profile))
+      ((and target-profile (< 1 (length matches)))
+       (ambiguous-profile-text chosen target-profile matches))
+      ((and (null target-profile) (< 1 (length matches)))
+       (profiles-line matches))
+      ((and target-profile (zerop (length matches)) (plusp (length profiles)))
+       (profile-not-polling-text chosen target-profile profiles))
+      ((and (null target-profile) (zerop (length matches)) (plusp (length profiles)))
        (wrong-browser-text chosen profiles))
       ((bridge-connected-p bridge)
        (let ((warnings (connection-warnings bridge chosen)))
          (if warnings
              (format nil "extension connected (~{~a~^; ~})" warnings)
-             (connected-text profiles chosen))))
+             (connected-text profiles chosen target-profile))))
       ((foreign-polling-p bridge)
        (format nil "'~a' is polling instead; remove it at ~a and install this one from /chrome"
                (bridge-foreign-name bridge) page))
+      ((foreign-origin-polling-p bridge)
+       (format nil "extension not polling: ~a" (foreign-origin-note chosen)))
       ((unauthorized-polling-p bridge)
        (format nil "an extension without this bridge's secret is polling; reload it at ~a ~
                     or install it from /chrome"
@@ -994,24 +915,35 @@ or NIL."
       (t
        (format nil "extension never polled: ~a" (diagnosis-next-step (browser-diagnosis chosen)))))))
 
-(defun relay-line (relay &optional (chosen (preferred-browser relay)))
+(defun relay-line (relay &optional (chosen (preferred-browser relay)) profile)
   "CONNECTION-LINE for a process that relays through the port's owner, for
-CHOSEN browser (defaulting to the relay's preferred one)."
+CHOSEN browser and optional PROFILE (defaulting to the relay's preferred one)."
   (multiple-value-bind (owner accepted) (relay-owner relay)
     (cond (accepted
            (let* ((profiles (status-profiles owner))
-                  (mine (profiles-of-browser profiles chosen)))
+                  (target-profile (normalize-profile profile))
+                  (matches (if target-profile
+                               (matching-profiles profiles chosen target-profile)
+                               (profiles-of-browser profiles chosen))))
              (format nil "relayed through the process serving 127.0.0.1:~d; ~a"
                      (relay-port relay)
-                     (cond ((< 1 (length mine)) (profiles-line mine))
-                           ((and (zerop (length mine)) (plusp (length profiles)))
+                     (cond ((and target-profile (< 1 (length matches)))
+                            (ambiguous-profile-text chosen target-profile matches))
+                           ((and (null target-profile) (< 1 (length matches)))
+                            (profiles-line matches))
+                           ((and target-profile (zerop (length matches)) (plusp (length profiles)))
+                            (profile-not-polling-text chosen target-profile profiles))
+                           ((and (null target-profile) (zerop (length matches)) (plusp (length profiles)))
                             (wrong-browser-text chosen profiles))
                            ((and owner (nlk:json-value owner :boolean "connected"))
                             (let ((warnings (append (connected-warnings chosen)
-                                                    (owner-foreign-warning owner))))
+                                                    (owner-foreign-warnings owner chosen))))
                               (if warnings
                                   (format nil "extension connected (~{~a~^; ~})" warnings)
-                                  (connected-text profiles chosen))))
+                                  (connected-text profiles chosen target-profile))))
+                           ((owner-foreign-origin-polling-p owner)
+                            (format nil "extension not polling there: ~a"
+                                    (foreign-origin-note chosen)))
                            (t (format nil "extension not polling there: ~a"
                                       (diagnosis-next-step (browser-diagnosis chosen))))))))
           (owner (refused-secret-text relay))
@@ -1034,15 +966,11 @@ CHOSEN browser (defaulting to the relay's preferred one)."
                        (session-background session-id))
                (panel session-id)))))
 
-(defun surface-routing-p ()
-  "Whether SURFACE publishes per-call :profile routing on BRIDGE-SEND."
-  (fboundp 'resolve-target-browser))
-
 (defun doctor-ask (bridge action object browser profile)
   "One doctor probe to BRIDGE, targeting BROWSER/PROFILE."
   (apply #'bridge-send bridge action object :timeout *doctor-timeout-seconds*
          (append (when browser (list :browser browser))
-                 (when (and profile (surface-routing-p)) (list :profile profile)))))
+                 (when profile (list :profile profile)))))
 
 (defun do-doctor (&optional session-id)
   "pi-chrome's doctor, one line: version probe, evaluate, page probe."
@@ -1098,7 +1026,7 @@ CHOSEN browser (defaulting to the relay's preferred one)."
       (push "page probe failed" warnings))
     (when (jv probe :boolean "webdriver")
       (push "Chrome reports navigator.webdriver to sites" warnings))
-    (nlk:when-let (warning (foreign-client-warning bridge browser))
+    (dolist (warning (bridge-foreign-warnings bridge browser))
       (push warning warnings))
     (nlk:when-let (warning (browser-polling-warning browser))
       (push warning warnings))
@@ -1115,10 +1043,6 @@ CHOSEN browser (defaulting to the relay's preferred one)."
     (and (stringp value) (plusp (length value))
          (string-downcase (string-trim " " value)))))
 
-(defun chosen-profile ()
-  "The profile id remembered in the shared config, or NIL when never chosen."
-  (%normalize-profile-value (funcall *config-read* '("chrome" "profile"))))
-
 (defun save-browser (id &optional session-id)
   "Remember browser ID in the shared config and for this image, and point
 whatever bridge runs here at it. Clears SESSION-ID's own browser and profile
@@ -1126,7 +1050,7 @@ overrides, so the new home choice applies to that session while other sessions
 keep theirs."
   (funcall *config-write* '("chrome" "browser") id)
   (setf *browser* id)
-  (when *bridge* (set-bridge-browser *bridge* id))
+  (set-bridge-browser nil id)
   (when (and (stringp session-id) (nlk:store-open-p))
     (set-session-browser session-id nil)
     (set-session-profile session-id nil)))
@@ -1149,13 +1073,16 @@ override to PROFILE-ID, or clear it back to the home choice with `auto'."
        (format nil "Chrome profile: auto (this session follows the home choice); ~a"
                (session-target-text session-id)))
       (t
-       (let ((profile-id (%normalize-profile-value word)))
-         (if (null profile-id)
-             (format nil "/chrome: profile id must not be blank")
-             (progn
-               (set-session-profile session-id profile-id)
-               (format nil "Chrome profile: ~a (this session); ~a"
-                       profile-id (session-target-text session-id)))))))))
+       (handler-case
+           (let ((profile-id (validate-profile-id word)))
+             (if (null profile-id)
+                 "/chrome: profile id must not be blank"
+                 (progn
+                   (set-session-profile session-id profile-id)
+                   (format nil "Chrome profile: ~a (this session); ~a"
+                           profile-id (session-target-text session-id)))))
+         (error (condition)
+           (format nil "/chrome: ~a" condition)))))))
 
 (defun browser-available-p (id)
   "Whether ID can be opened here: detection found it installed, or found no
@@ -1265,7 +1192,7 @@ which browser/profile it targets."
                   (nle:run-row "Doctor" "/chrome doctor" :detail "probe the extension: its version, an evaluate, a page")
                   (nle:run-row "Install the extension" "/chrome onboard"
                                :detail (format nil "open ~a and the folder to load unpacked"
-                                               (browser-page (effective-browser session-id *bridge*))))
+                                               (extension-page (effective-browser session-id *bridge*))))
                   (nle:run-row (format nil "Profile: ~a" (or (effective-profile session-id) "auto"))
                                "/chrome profile"
                                :detail (session-target-text session-id)))
@@ -1277,7 +1204,9 @@ which browser/profile it targets."
                       (nle:run-row "Bring Chrome forward" "/chrome background off"
                                    :detail "this session's actions take Chrome's focus"
                                    :mark (if on "" "●") :mark-tone :accent))))
-            (list (nle:run-row (format nil "Browser: ~a" (browser-name (effective-browser session-id *bridge*)))
+            (list (nle:run-row (format nil "Browser: ~a"
+                                       (let ((browser (effective-browser session-id *bridge*)))
+                                         (or (browser-name browser) (browser-label browser))))
                                "/chrome browser"
                                :detail "which Chromium browser to drive: Chrome, Chromium, Brave, Edge, Vivaldi or Arc"))))))
 

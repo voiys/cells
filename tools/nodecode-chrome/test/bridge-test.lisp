@@ -711,7 +711,6 @@ outlives CLACK:STOP when nobody joins the handler that owns it."
                                               (bridge-http port :get query :origin +fake-origin+
                                                            :secret secret :timeout 10)))))
             (started (get-internal-real-time)))
-        (declare (ignore fresh-poll))
         (bt2:join-thread first)
         (is (< (/ (- (get-internal-real-time) started) internal-time-units-per-second) 2) "stale /next answered at once")
         (is (equal "none" (nlk:json-value (second first-reply) :text "type")))
@@ -719,7 +718,8 @@ outlives CLACK:STOP when nobody joins the handler that owns it."
           (let ((sender (nlk:spawn "generation-sender"
                            (setf result (chrome::bridge-send bridge "tab.list" nil
                                                              :timeout 5 :profile "stale")))))
-            (is (await (:timeout 5) second-reply) "the fresh poll takes the command")
+            (bt2:join-thread fresh-poll)
+            (is second-reply "the fresh poll takes the command")
             (let* ((body (second second-reply))
                    (id (nlk:json-value body :text "command" "id")))
               (is (equal "command" (nlk:json-value body :text "type")))
@@ -843,3 +843,152 @@ outlives CLACK:STOP when nobody joins the handler that owns it."
       (is (search "last seen 12" (princ-to-string condition)))
       (is (not (search "last seen 0s" (princ-to-string condition))))
       (is (not (search "did not pick up" (princ-to-string condition)))))))
+
+(deftest chrome-cell-bridge-legacy-poller-is-chrome-only-never-steals-brave (with-chrome-bridge (port bridge))
+  ;; A legacy extension (no ?browser=) counts as Chrome only: beside Brave it
+  ;; does not inflate Brave's profile count, and beside two Brave profiles it
+  ;; never steals an untargeted Brave command.
+  (with-saved-globals ((chrome::*long-poll-seconds* 0.3)
+                       (chrome::*profile-quiet-seconds* 2))
+    (with-fake-extension (port (lambda (command)
+                                 (declare (ignore command))
+                                 (values t "legacy ran"))
+                          :instance "legacy-id")
+      (with-fake-extension (port (lambda (command)
+                                   (declare (ignore command))
+                                   (values t "brave one"))
+                            :instance "b1" :browser "brave")
+        (is (await () (eql 2 (chrome::profile-count bridge))))
+        (chrome::set-bridge-browser bridge "brave")
+        (is (equal "brave one" (chrome::bridge-send bridge "tab.list" nil :timeout 5)))
+        (let ((line (chrome::connection-line)))
+          (is (search "extension connected (Brave (profile b1)); also polling: Chrome (profile legacy-i)" line))
+          (is (not (search "2 Brave profiles" line))))
+        (with-fake-extension (port (lambda (command)
+                                     (declare (ignore command))
+                                     (values t "brave two"))
+                              :instance "b2" :browser "brave")
+          (is (await () (eql 3 (chrome::profile-count bridge))))
+          (is-present (condition (signals-error chrome:chrome-command-failed
+                                   (chrome::bridge-send bridge "tab.list" nil :timeout 5)))
+            "two Brave profiles refuse even when a legacy Chrome poller is live"
+            (is (search "2 Brave profiles" (princ-to-string condition)))
+            (is (not (search "legacy" (princ-to-string condition)))))
+          ;; Even if a Brave command were already queued when two Brave profiles
+          ;; exist, the legacy Chrome poller must not steal it on /next.
+          (let ((pending (chrome::%make-pending :id "p-brave-race" :action "tab.list"
+                                                :browser "brave"
+                                                :params (nlk:make-json-object))))
+            (bt2:with-lock-held ((chrome::bridge-lock bridge))
+              (setf (gethash "p-brave-race" (chrome::bridge-pending bridge)) pending
+                    (chrome::bridge-queue bridge) (list pending)))
+            (nlk:with-cleanup ((bt2:with-lock-held ((chrome::bridge-lock bridge))
+                                 (chrome::%settle-pending bridge pending)))
+              (multiple-value-bind (status body)
+                  (bridge-http port :get "/next?name=Nodecode%20Chrome%20Connector%20legacy&instance=legacy-id"
+                               :origin +fake-origin+ :secret (chrome::bridge-secret bridge)
+                               :timeout 2)
+                (is (eql status 200))
+                (is (equal "none" (nlk:json-value body :text "type")))
+                (is (null (chrome::pending-delivered-at pending)))))))))))
+
+(deftest chrome-cell-bridge-uuid-profile-prefix-matching-and-hints (with-chrome-bridge (port bridge))
+  ;; Real extension instances are 36-char UUIDs. Status displays 8-char prefixes
+  ;; when unique, routing accepts both the 8-char prefix and full UUID, unknown
+  ;; profile hints suggest a live id (never the missing one), colliding prefixes
+  ;; refuse loudly with full ids, and percent-encoded ?instance= decodes cleanly.
+  (with-saved-globals ((chrome::*long-poll-seconds* 0.3)
+                       (chrome::*profile-quiet-seconds* 2))
+    (let ((uuid-a "a1b2c3d4-1111-4222-8333-444455556666")
+          (uuid-b "99887766-2222-4333-8444-555566667777"))
+      (with-fake-extension (port (lambda (command)
+                                   (declare (ignore command))
+                                   (values t "uuid a"))
+                            :instance uuid-a :browser "chrome")
+        (with-fake-extension (port (lambda (command)
+                                     (declare (ignore command))
+                                     (values t "uuid b"))
+                              :instance uuid-b :browser "chrome")
+          (is (await () (eql 2 (chrome::profile-count bridge))))
+          ;; Untargeted refusal names short prefixes AND suggests /chrome profile <live-id>.
+          (is-present (condition (signals-error chrome:chrome-command-failed
+                                   (chrome::bridge-send bridge "tab.list" nil :timeout 5)))
+            "two UUID profiles refuse naming /chrome profile"
+            (is (search "Chrome (profile 99887766), Chrome (profile a1b2c3d4)"
+                        (princ-to-string condition)))
+            (is (search "/chrome profile 99887766" (princ-to-string condition))))
+          ;; Short 8-char prefix from status routes directly, as does the full UUID.
+          (is (equal "uuid a" (chrome::bridge-send bridge "tab.list" nil :timeout 5 :profile "a1b2c3d4")))
+          (is (equal "uuid b" (chrome::bridge-send bridge "tab.list" nil :timeout 5 :profile uuid-b)))
+          ;; Unknown profile suggests a real live id, never the dead id.
+          (is-present (condition (signals-error chrome:chrome-command-failed
+                                   (chrome::bridge-send bridge "tab.list" nil :timeout 5 :profile "nope")))
+            "missing profile suggests a live id"
+            (is (search "/chrome profile 99887766" (princ-to-string condition)))
+            (is (not (search "/chrome profile nope" (princ-to-string condition))))))))
+    ;; Colliding 8-char prefixes refuse loudly naming full ids; a longer prefix wins.
+    (let ((col-1 "deadbeef-1111-4000-8000-000000000001")
+          (col-2 "deadbeef-2222-4000-8000-000000000002"))
+      (with-fake-extension (port (lambda (command)
+                                   (declare (ignore command))
+                                   (values t "col 1"))
+                            :instance col-1 :browser "brave")
+        (with-fake-extension (port (lambda (command)
+                                     (declare (ignore command))
+                                     (values t "col 2"))
+                              :instance col-2 :browser "brave")
+          (is (await () (eql 2 (length (chrome::profiles-of-browser (chrome::live-profiles bridge) "brave")))))
+          (is-present (condition (signals-error chrome:chrome-command-failed
+                                   (chrome::bridge-send bridge "tab.list" nil :timeout 5
+                                                        :browser "brave" :profile "deadbeef")))
+            "ambiguous prefix refuses with full ids"
+            (is (search col-1 (princ-to-string condition)))
+            (is (search col-2 (princ-to-string condition))))
+          (is (equal "col 2" (chrome::bridge-send bridge "tab.list" nil :timeout 5
+                                                  :browser "brave" :profile "deadbeef-2"))))))
+    ;; Percent-encoded ?instance= is decoded in note-seen.
+    (multiple-value-bind (status)
+        (bridge-http port :get "/next?name=Nodecode%20Chrome%20Connector%20fake&instance=prof%2F1&browser=edge"
+                     :origin +fake-origin+ :secret (chrome::bridge-secret bridge) :timeout 2)
+      (is (eql status 200))
+      (is (gethash "prof/1" (chrome::bridge-instances bridge))))))
+
+(deftest chrome-cell-bridge-timeout-does-not-refresh-poller-seen-and-foreign-expires
+    (with-chrome-bridge (port bridge))
+  ;; A delivered command that times out decrements in-flight WITHOUT refreshing
+  ;; poller-seen, so a dead poller ages out instead of staying zombie-live.
+  (with-saved-globals ((chrome::*long-poll-seconds* 0.2)
+                       (chrome::*profile-quiet-seconds* 2))
+    (let* ((secret (chrome::bridge-secret bridge))
+           (old-time (- (get-universal-time) 10))
+           (sender (nlk:spawn "timeout-sender"
+                     (signals-error chrome:chrome-timeout
+                       (chrome::bridge-send bridge "page.probe" nil :timeout 0.4)))))
+      (is (await () (chrome::bridge-queue bridge)))
+      (multiple-value-bind (status body)
+          (bridge-http port :get "/next?name=Nodecode%20Chrome%20Connector%20fake&instance=dead-p&browser=chrome"
+                       :origin +fake-origin+ :secret secret :timeout 2)
+        (is (eql status 200))
+        (is (equal "command" (nlk:json-value body :text "type"))))
+      ;; Backdate seen while in-flight, simulating a browser that crashed mid-command.
+      (let ((poller (gethash "dead-p" (chrome::bridge-instances bridge))))
+        (bt2:with-lock-held ((chrome::bridge-lock bridge))
+          (setf (chrome::poller-seen poller) old-time))
+        (is (eql 1 (chrome::profile-count bridge)) "still live while in-flight")
+        (is (bt2:join-thread sender) "command timed out")
+        (is (zerop (chrome::poller-in-flight poller)))
+        (is (eql old-time (chrome::poller-seen poller)) "timeout did not refresh seen")
+        (is (zerop (chrome::profile-count bridge)) "dead poller evicted at once"))))
+  ;; Stale foreignClient expires from /status past 60s.
+  (setf (chrome::bridge-foreign-name bridge) "Old Foreign"
+        (chrome::bridge-foreign-seen bridge) (- (get-universal-time) 120))
+  (let ((body (nth-value 1 (bridge-http port :get "/status"))))
+    (is (null (nlk:json-value body :text "foreignClient")) "stale foreignClient expires"))
+  ;; A refused foreign origin surfaces in timeout and status.
+  (setf (chrome::bridge-foreign-origin-seen bridge) (get-universal-time))
+  (is-present (condition (signals-error chrome:chrome-timeout
+                           (chrome::bridge-send bridge "tab.list" nil :timeout 0.2)))
+    "timeout surfaces recent refused foreign origin"
+    (is (search "another extension copy tried this bridge" (princ-to-string condition))))
+  (is (search "another extension copy tried this bridge" (chrome::connection-line)))
+  (is (search "another extension copy tried this bridge" (chrome:status))))

@@ -459,3 +459,130 @@ bound, else a fresh one), playing the process that serves it."
               (is (eql 1 fails))
               (is (chrome::bridge-p chrome::*bridge*))
               (is (not (chrome::relay-p chrome::*bridge*))))))))))
+
+(deftest chrome-cell-relay-set-browser-on-stale-relay-updates-live-bridge ()
+  ;; A browser switch that captured the relay before takeover took *BRIDGE*
+  ;; must still update the new live bridge on the same port (Blocker 5).
+  (with-saved-globals ((chrome::*reclaim-seconds* 0.1))
+    (let ((port nil)
+          (secret (chrome::make-bridge-secret)))
+      (with-owner (port owner :secret secret)
+        (with-relay (relay port secret :browser "chrome")
+          (chrome::stop-bridge owner)
+          (is (await (:timeout 5) (chrome::bridge-p chrome::*bridge*)))
+          (is (chrome::relay-stopping-p relay))
+          (is (equal "chrome" (chrome::bridge-browser chrome::*bridge*)))
+          (chrome::set-bridge-browser relay "brave")
+          (is (equal "brave" (chrome::bridge-browser chrome::*bridge*)) "updating the superseded relay updates the live bridge too")
+          (chrome::set-bridge-browser nil "edge")
+          (is (equal "edge" (chrome::bridge-browser chrome::*bridge*)) "NIL updates current *bridge* under lock"))))))
+
+(deftest chrome-cell-relay-capability-and-secret-checks-cover-default-and-retry ()
+  ;; 1. Requesting default "chrome" against an older owner configured for Brave
+  ;;    fails loudly instead of silently running in Brave.
+  (let ((port nil))
+    (with-owner (port owner)
+      (with-relay (relay port (chrome::bridge-secret owner) :browser "chrome")
+        (let ((old-brave (nlk:json-object "browser" "brave" "protocol" 1 "authorized" t)))
+          (with-stubbed-fdefinition (chrome::relay-owner (r)
+                                      (when r (values old-brave t)))
+            (is-present (condition (signals-error chrome:chrome-command-failed
+                                     (chrome::bridge-send relay "tab.list" nil :timeout 2)))
+              "chrome target on an old Brave owner refuses loudly"
+              (is (search "older build without browser routing" (princ-to-string condition)))))))))
+  ;; 2. Against a wrong-secret owner with a profile target, refused secret wins
+  ;;    (CHROME-OFFLINE) over missing profile capability (CHROME-COMMAND-FAILED).
+  (let ((port nil))
+    (with-owner (port owner)
+      (with-relay (relay port (chrome::make-bridge-secret))
+        (is-present (condition (signals-error chrome:chrome-offline
+                                 (chrome::bridge-send relay "tab.list" nil :timeout 2 :profile "p1")))
+          "wrong secret signals chrome-offline even with profile target"
+          (is (search "refuses this machine's secret" (princ-to-string condition)))))))
+  ;; 3. After a transport error and lost takeover, retry re-checks capabilities
+  ;;    against the new owner before posting again.
+  (with-saved-globals ((chrome::*reclaim-seconds* 600))
+    (let ((port nil)
+          (owner-calls 0)
+          (post-calls 0))
+      (with-owner (port owner)
+        (with-relay (relay port (chrome::bridge-secret owner) :browser "brave")
+          (let ((new-cap (nlk:json-object "browser" "chrome" "protocol" 2
+                                          "capabilities" #("browser-routing" "profile-routing")
+                                          "authorized" t))
+                (old-owner (nlk:json-object "browser" "chrome" "protocol" 1 "authorized" t)))
+            (with-stubbed-fdefinition (chrome::relay-owner (r)
+                                        (incf owner-calls)
+                                        (when r
+                                          (if (= owner-calls 1)
+                                              (values new-cap t)
+                                              (values old-owner t))))
+              (with-stubbed-fdefinition (nlk:http (method url &rest args)
+                                          (if (and (eq method :post) (search "/command" url))
+                                              (progn (incf post-calls)
+                                                     (error 'usocket:connection-reset-error))
+                                              (apply original method url args)))
+                (is-present (condition (signals-error chrome:chrome-command-failed
+                                         (chrome::bridge-send relay "tab.list" nil :timeout 2
+                                                              :browser "brave")))
+                  "retry checks the new owner's capabilities before sending"
+                  (is (search "older build without browser routing" (princ-to-string condition))))
+                (is (eql 2 owner-calls) "status re-checked on retry")
+                (is (eql 1 post-calls) "second POST never sent to incompatible new owner")))))))))
+
+(deftest chrome-cell-relay-timeout-and-close-do-not-retry-and-warnings-pass ()
+  ;; usocket:timeout-error maps to CHROME-TIMEOUT with no retry; close-bridge
+  ;; mid-transport fails CHROME-OFFLINE without retrying; benign warnings pass.
+  (with-saved-globals ((chrome::*reclaim-seconds* 600))
+    (let ((port nil)
+          (posts 0))
+      (with-owner (port owner)
+        (with-relay (relay port (chrome::bridge-secret owner))
+          (with-stubbed-fdefinition (nlk:http (method url &rest args)
+                                      (if (and (eq method :post) (search "/command" url))
+                                          (progn (incf posts) (error 'usocket:timeout-error))
+                                          (apply original method url args)))
+            (is (signals-error chrome:chrome-timeout
+                  (chrome::bridge-send relay "tab.list" nil :timeout 2)))
+            (is (eql 1 posts) "usocket:timeout-error never retries"))
+          ;; A benign warning during post is not promoted to a fatal error.
+          (with-cell-stop ((owner-extension port owner #'echo-handler))
+            (with-stubbed-fdefinition (nlk:http (method url &rest args)
+                                        (when (and (eq method :post) (search "/command" url))
+                                          (warn "harmless relay note"))
+                                        (apply original method url args))
+              (is (equal "tab.list"
+                         (nlk:json-value
+                          (handler-bind ((warning #'muffle-warning))
+                            (chrome::bridge-send relay "tab.list" nil :timeout 5))
+                          :text "action")))))
+          ;; If close-bridge stops our relay during a transport error, bail offline.
+          (setf posts 0)
+          (with-stubbed-fdefinition (nlk:http (method url &rest args)
+                                      (if (and (eq method :post) (search "/command" url))
+                                          (progn (incf posts)
+                                                 (chrome::close-bridge)
+                                                 (error 'usocket:connection-reset-error))
+                                          (apply original method url args)))
+            (is (signals-error chrome:chrome-offline
+                  (chrome::bridge-send relay "tab.list" nil :timeout 2)))
+            (is (eql 1 posts) "closed relay never retries")))))))
+
+(deftest chrome-cell-relay-status-respects-targeted-profile (with-chrome-session (sid))
+  (with-saved-globals ((chrome::*long-poll-seconds* 0.3)
+                       (chrome::*profile-quiet-seconds* 2))
+    (let ((port nil))
+      (with-owner (port owner)
+        (with-relay (relay port (chrome::bridge-secret owner))
+          (with-cell-stop ((owner-extension port owner #'echo-handler :instance "a" :browser "chrome"))
+            (with-cell-stop ((owner-extension port owner #'echo-handler :instance "b" :browser "chrome"))
+              (is (await () (eql 2 (chrome::profile-count owner))))
+              (is (search "2 Chrome profiles run the extension" (chrome:status :session-id sid)))
+              (chrome::set-session-profile sid "b")
+              (let ((status (chrome:status :session-id sid))
+                    (line (chrome::connection-line sid)))
+                (is (search "extension: connected (Chrome (profile b)); also polling: Chrome (profile a)" status))
+                (is (search "extension connected (Chrome (profile b)); also polling: Chrome (profile a)" line)))
+              (chrome::set-session-profile sid "gone")
+              (is (search "Chrome profile 'gone' is not polling" (chrome:status :session-id sid)))
+              (is (search "Chrome profile 'gone' is not polling" (chrome::connection-line sid))))))))))

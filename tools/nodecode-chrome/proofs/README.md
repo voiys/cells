@@ -8,7 +8,7 @@ their counterexamples.  The `target/` models describe the target design
 (multi-browser/multi-profile routing, atomic settle, per-machine cold-start
 locking and relay retry/protocol negotiation) and pass.
 
-Verified with `ttla 0.12.1 (tiger-tla)`.
+Verified with `ttla 0.12.2 (tiger-tla)`.
 
 ## Layout
 
@@ -42,7 +42,7 @@ were renamed by invariant).  `ttla` uses `<Module>.cfg` by default; pass
 | `current` | `ChromeCurrentTakeover` | `ChromeCurrentTakeover.BrowserSwitchSticks.cfg` | Counterexample variant. A browser switch writes the stale relay ref while takeover copied the old browser into the new bridge. | FAIL, exit 12 (`BrowserSwitchSticks`) |
 | `target` | `ChromeTargetRouting` | `ChromeTargetRouting.cfg` | Target proof. `DeliveredMatchesTarget`, `UntargetedNeverAmbiguous`, `NoBusyEviction`, `SettledExactlyOnce`, `InFlightMatchesDelivered`, `StoppedDrainsPending`. | PASS, exit 0; quality PASS |
 | `target` | `ChromeTargetRelayAndStart` | `ChromeTargetRelayAndStart.cfg` | Target proof. `SecretAgreement`, `NoExtensionDowngrade`, `SingleOwnerConsistency`, `LockMutualExclusion`, `LiveBridgeNeverOffline`, `BrowserSwitchSticks`. | PASS, exit 0; quality PASS |
-| `target` | `ChromeTargetRelayRetry` | `ChromeTargetRelayRetry.cfg` | Target proof. `RetriesAtMostOnce`, `NoSpuriousOffline`, `DoneImpliesLiveOwner`, `RetryDelivers`: local stopping-relay forwarding and one POST /command retry after lost takeover. | PASS, exit 0; quality PASS |
+| `target` | `ChromeTargetRelayRetry` | `ChromeTargetRelayRetry.cfg` | Target proof. `RetriesAtMostOnce`, `NoSpuriousOffline`, `DoneImpliesLiveOwner`, `RetryDelivers`, `RetryNeverRunsOnIncompatibleOwner`: local stopping-relay forwarding and one POST /command retry after lost takeover with capability re-check. | PASS, exit 0; quality PASS |
 | `target` | `ChromeTargetProtocolMismatch` | `ChromeTargetProtocolMismatch.cfg` | Target proof. `NeverSilentlyWrong`, `FailsLoudlyWhenUnsupported`, `SupportedSucceeds`, `DefaultAlwaysServed`, `ErrorSendsNothing`, `UnauthorizedFailsLoudly`: protocol/capability check. | PASS, exit 0; quality PASS |
 
 ## What each model proves
@@ -92,23 +92,26 @@ were renamed by invariant).  `ttla` uses `<Module>.cfg` by default; pass
     that browser);
   - a poller with `inFlight > 0` stays live past the quiet window
     (`NoBusyEviction`);
-  - delivery refreshes `seen` and increments in-flight; `/result`, stop-bridge
-    and timeout/unwind settle atomically at most once (`SettledExactlyOnce`,
+  - delivery refreshes `seen` and increments in-flight; `/result` refreshes
+    `seen`, while `stop-bridge` and timeout/unwind settle atomically at most
+    once without extending a dead poller's `seen` (`SettledExactlyOnce`,
     `InFlightMatchesDelivered`);
   - `stop-bridge` drains queued/delivered commands to a settled state
     (`StoppedDrainsPending`).
 - **`ChromeTargetRelayAndStart.tla`** — two homes (v2 new, v1 old) share the
-  folder lock: `install-extension` is semver upgrade-only, `bridge-token` reads
-  and mints under the same lock, so secrets agree and the extension is never
-  downgraded.  Only one port owner exists; takeover copies the relay browser
-  and browser switch sticks under the serialized bridge lock.
-- **`ChromeTargetRelayRetry.tla`** — three homes (owner 1, relays 2 and 3).
-  When owner 1 exits, relays 2/3 race for takeover.  A caller that captured the
-  old relay:
+  extension folder lock: `install-extension` is semver upgrade-only,
+  `bridge-token` reads and mints under the same lock, so secrets agree and the
+  extension is never downgraded.  Only one port owner exists; takeover copies
+  the relay browser, and a browser switch that captured a stale relay before
+  takeover still updates the live bridge under `*bridge-lock*`.
+- **`ChromeTargetRelayRetry.tla`** — three homes (owner 1, relays 2 and 3,
+  where home 3 may be a compatible or older build).  When owner 1 exits,
+  relays 2/3 race for takeover.  A caller that captured the old relay:
   - forwards to its own new `*bridge*` when its relay ref is stopping-p and
     its process won takeover;
-  - otherwise sees the connection error and retries `POST /command` exactly
-    once against the new owner (home 3);
+  - otherwise sees the connection error, re-checks capabilities against the
+    new owner (home 3), fails loudly if incompatible, and retries
+    `POST /command` at most once when compatible;
   - surfaces offline only if no owner exists.
 - **`ChromeTargetProtocolMismatch.tla`** — the relay queries `GET /status`
   with the bearer and learns capabilities (`browser-routing`,

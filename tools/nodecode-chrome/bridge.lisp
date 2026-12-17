@@ -209,6 +209,32 @@ which leaves the target untargeted (one live profile of the browser)."
                    (string-trim '(#\Space #\Tab #\Newline #\Return) value))))
     (when (and text (plusp (length text))) text)))
 
+(defun validate-browser-id (value)
+  "Validate VALUE as a known Chromium browser id (trimmed, downcased), or NIL
+when VALUE is NIL. Signals an error on an unknown or non-string browser."
+  (when value
+    (unless (stringp value)
+      (error "Chrome browser must be a string, got ~s" value))
+    (let ((id (string-downcase (string-trim '(#\Space #\Tab #\Newline #\Return) value))))
+      (if (browser-entry id)
+          id
+          (error "Unknown Chrome browser ~s (expected one of ~{~a~^, ~})"
+                 value (mapcar (lambda (entry) (getf entry :id)) *chromium-browsers*))))))
+
+(defun validate-profile-id (value)
+  "Validate VALUE as a profile id (trimmed, no whitespace, <= 128 chars), or NIL
+when VALUE is NIL or blank. Signals an error on an invalid value."
+  (when value
+    (unless (stringp value)
+      (error "Chrome profile must be a string, got ~s" value))
+    (let ((trimmed (string-trim '(#\Space #\Tab #\Newline #\Return) value)))
+      (cond ((zerop (length trimmed)) nil)
+            ((some (lambda (c) (member c '(#\Space #\Tab #\Newline #\Return))) trimmed)
+             (error "Chrome profile must be one profile id without spaces, got ~s" value))
+            ((> (length trimmed) 128)
+             (error "Chrome profile is too long (~d characters)" (length trimmed)))
+            (t trimmed)))))
+
 ;;; --- state ----------------------------------------------------------------
 
 (nlk:define-record (poller (:constructor %make-poller))
@@ -216,7 +242,6 @@ which leaves the target untargeted (one live profile of the browser)."
   (seen 0 :type integer)
   (browser "chrome" :type string)
   (instance "" :type string)
-  (browser-unknown-p nil)
   (waker nil)
   (in-flight 0 :type integer)
   (generation 0 :type integer))
@@ -331,14 +356,19 @@ BROWSER, the last seen of that browser family's pollers."
   "Whether an authenticated request from another Origin was refused in the last minute."
   (and seen (< (- (get-universal-time) seen) 60)))
 
+(defun owner-foreign-origin-polling-p (owner)
+  "Whether OWNER's /status reports an authenticated request from another Origin in the last minute."
+  (nlk:when-let (seen (and owner (nlk:json-value owner :number "foreignOriginSeenAt")))
+    (< (- (get-universal-time) seen) 60)))
+
 (defun unauthorized-polling-p (bridge &aux (seen bridge.unauthorized-seen))
   "Whether a poll without the bridge secret came in the last minute."
   (and seen (< (- (get-universal-time) seen) 60)))
 
 (defun %live-profiles (bridge &aux (now (get-universal-time)) (live '()))
-  "List of (INSTANCE BROWSER SEEN LEGACY-P) for live pollers, sorted by browser
-then instance, forgetting ones quiet past *PROFILE-QUIET-SECONDS* unless a
-command is in flight on them. Call with BRIDGE's lock held."
+  "List of (INSTANCE BROWSER SEEN) for live pollers, sorted by browser then
+instance, forgetting ones quiet past *PROFILE-QUIET-SECONDS* unless a command
+is in flight on them. Call with BRIDGE's lock held."
   ;; A live profile polls again as soon as a poll answers, so it is never
   ;; quiet longer than a long poll, bar a command that runs longer. A poller
   ;; with a delivered command (in-flight > 0) stays live however long the
@@ -346,8 +376,7 @@ command is in flight on them. Call with BRIDGE's lock held."
   (maphash (lambda (instance poller)
              (if (or (plusp (poller-in-flight poller))
                      (< (- now (poller-seen poller)) *profile-quiet-seconds*))
-                 (push (list instance (poller-browser poller) (poller-seen poller)
-                             (poller-browser-unknown-p poller))
+                 (push (list instance (poller-browser poller) (poller-seen poller))
                        live)
                  (remhash instance bridge.instances)))
            bridge.instances)
@@ -368,50 +397,84 @@ command is in flight on them. Call with BRIDGE's lock held."
     (length (%live-profiles bridge))))
 
 (defun profiles-of-browser (profiles browser)
-  "The profiles in PROFILES whose browser is BROWSER, plus a legacy poller
-that sent no ?browser= (it predates the handshake and runs in any Chromium)."
-  (remove-if-not (lambda (profile)
-                   (or (string-equal (second profile) browser)
-                       (fourth profile)))
-                 profiles))
+  "The profiles in PROFILES whose browser is BROWSER."
+  (remove-if-not (lambda (profile) (string-equal (second profile) browser)) profiles))
+
+(defun matching-profiles (profiles browser profile)
+  "Live pollers of BROWSER in PROFILES matching PROFILE: an exact instance
+match wins; otherwise every non-empty instance with PROFILE as a prefix."
+  (let* ((mine (profiles-of-browser profiles browser))
+         (exact (find profile mine :key #'first :test #'equal)))
+    (cond (exact (list exact))
+          ((and (stringp profile) (plusp (length profile)))
+           (remove-if-not (lambda (entry)
+                            (and (plusp (length (first entry)))
+                                 (uiop:string-prefix-p profile (first entry))))
+                          mine))
+          (t nil))))
 
 (defun profile-live-p (profiles browser profile)
-  "Whether PROFILES has a live poller of BROWSER whose instance is PROFILE."
-  (some (lambda (entry)
-          (and (equal (first entry) profile)
-               (or (string-equal (second entry) browser)
-                   (fourth entry))))
-        profiles))
+  "Whether PROFILES has a single unambiguous live poller of BROWSER matching PROFILE."
+  (= 1 (length (matching-profiles profiles browser profile))))
 
-(defun profile-label (instance browser)
-  "A poller as status names it: its browser and its profile's short instance."
-  (let ((id (and (stringp instance) (plusp (length instance))
-                 (if (<= (length instance) 8) instance (subseq instance 0 8)))))
-    (format nil "~a (profile ~a)" (browser-label browser) (or id "unknown"))))
+(defun short-instance-id (instance)
+  "INSTANCE's short display prefix (first 8 chars), or NIL for empty."
+  (when (and (stringp instance) (plusp (length instance)))
+    (if (<= (length instance) 8) instance (subseq instance 0 8))))
+
+(defun display-instance-id (instance &optional profiles)
+  "INSTANCE as status and error hints print it: its 8-char prefix when unique
+among PROFILES, else the full id, or \"unknown\" when empty."
+  (let ((short (short-instance-id instance)))
+    (cond ((null short) "unknown")
+          ((and profiles
+                (< 1 (count-if (lambda (entry)
+                                 (equal short (short-instance-id (first entry))))
+                               profiles)))
+           instance)
+          (t short))))
+
+(defun profile-label (instance browser &optional profiles)
+  "A poller as status names it: its browser and its profile's instance."
+  (format nil "~a (profile ~a)" (browser-label browser)
+          (display-instance-id instance profiles)))
 
 (defun profiles-summary (profiles)
   "PROFILES as one comma-separated list of named pollers."
   (format nil "~{~a~^, ~}"
-          (mapcar (lambda (profile) (profile-label (first profile) (second profile))) profiles)))
+          (mapcar (lambda (profile)
+                    (profile-label (first profile) (second profile) profiles))
+                  profiles)))
+
+(defun suggested-profile-id (profiles)
+  "One usable live profile id from PROFILES, or NIL when none carry an id."
+  (let ((first-named (find-if (lambda (entry)
+                                (and (stringp (first entry)) (plusp (length (first entry)))))
+                              profiles)))
+    (when first-named
+      (display-instance-id (first first-named) profiles))))
 
 (defun profiles-line (profiles)
   "Status line when PROFILES leave no single poller to drive: names each."
-  (let ((browsers (remove-duplicates (mapcar #'second profiles) :test #'string-equal)))
+  (let ((browsers (remove-duplicates (mapcar #'second profiles) :test #'string-equal))
+        (example (or (suggested-profile-id profiles) "<id>")))
     (format nil "~d ~@[~a ~]profiles run the extension (~a); commands are refused until it is off ~
-                 at ~a in all but one"
+                 at ~a in all but one, or run /chrome profile ~a to target one"
             (length profiles)
             (and (= 1 (length browsers)) (browser-label (first browsers)))
             (profiles-summary profiles)
-            (extension-page (or (second (first profiles)) *browser*)))))
+            (extension-page (or (second (first profiles)) *browser*))
+            example)))
 
 (defun two-profiles-text (browser profiles bridge-name)
   "The refusal when PROFILES of one browser poll BRIDGE-NAME."
-  (format nil "~d ~a profiles run '~a' against this bridge (~a), so a command would go to ~
-               whichever polls first and a tab id from one is unknown to the other. Turn it ~
-               off at ~a in every profile but the one to drive; commands ~
-               work again within half a minute."
-          (length profiles) (browser-label browser) bridge-name (profiles-summary profiles)
-          (extension-page browser)))
+  (let ((example (or (suggested-profile-id profiles) "<id>")))
+    (format nil "~d ~a profiles run '~a' against this bridge (~a), so a command would go to ~
+                 whichever polls first and a tab id from one is unknown to the other. Run ~
+                 /chrome profile ~a to target one, or turn it off at ~a in every profile but ~
+                 the one to drive; commands work again within half a minute."
+            (length profiles) (browser-label browser) bridge-name (profiles-summary profiles)
+            example (extension-page browser))))
 
 (defun wrong-browser-text (chosen profiles)
   "The refusal when CHOSEN is not polling but PROFILES are: names both, and the fix."
@@ -425,46 +488,74 @@ that sent no ?browser= (it predates the handshake and runs in any Chromium)."
 
 (defun profile-not-polling-text (browser profile profiles)
   "The refusal when PROFILE of BROWSER is targeted but other pollers are live."
-  (format nil "~a profile '~a' is not polling this bridge; polling instead: ~a. Run ~
-               /chrome profile ~a to target a live profile, or /chrome profile auto to clear it."
-          (browser-label browser) profile (profiles-summary profiles) profile))
+  (let* ((mine (profiles-of-browser profiles browser))
+         (live-id (suggested-profile-id mine))
+         (others (remove-if (lambda (entry) (string-equal (second entry) browser)) profiles))
+         (other-browser (and others (second (first others)))))
+    (cond (live-id
+           (format nil "~a profile '~a' is not polling this bridge; polling instead: ~a. Run ~
+                        /chrome profile ~a to target a live profile, or /chrome profile auto to clear it."
+                   (browser-label browser) profile (profiles-summary profiles) live-id))
+          (other-browser
+           (format nil "~a profile '~a' is not polling this bridge; polling instead: ~a. Run ~
+                        /chrome browser ~a to switch browsers, or /chrome profile auto to clear it."
+                   (browser-label browser) profile (profiles-summary profiles) other-browser))
+          (t
+           (format nil "~a profile '~a' is not polling this bridge; polling instead: ~a. Run ~
+                        /chrome profile auto to clear the profile target."
+                   (browser-label browser) profile (profiles-summary profiles))))))
 
-(defun connected-text (profiles chosen)
-  "Status phrase for a connected bridge: the chosen browser's pollers, plus
-any other browsers also polling."
-  (let* ((mine (profiles-of-browser profiles chosen))
-         (others (remove-if (lambda (profile) (string-equal (second profile) chosen)) profiles)))
-    (cond ((plusp (length mine))
+(defun ambiguous-profile-text (browser profile matches)
+  "The refusal when PROFILE is a prefix matching more than one live profile of BROWSER."
+  (format nil "~a profile prefix '~a' matches ~d live profiles (~a); pass a longer id with ~
+               /chrome profile <id>."
+          (browser-label browser) profile (length matches)
+          (format nil "~{~a~^, ~}"
+                  (mapcar (lambda (entry)
+                            (format nil "~a (profile ~a)" (browser-label (second entry))
+                                    (first entry)))
+                          matches))))
+
+(defun connected-text (profiles chosen &optional profile)
+  "Status phrase for a connected bridge: the chosen browser's (or targeted
+profile's) pollers, plus any other pollers also active."
+  (let* ((target-profile (normalize-profile profile))
+         (matches (if target-profile
+                      (matching-profiles profiles chosen target-profile)
+                      (profiles-of-browser profiles chosen)))
+         (others (remove-if (lambda (entry) (member entry matches :test #'eq)) profiles)))
+    (cond ((and target-profile (< 1 (length matches)))
+           (ambiguous-profile-text chosen target-profile matches))
+          ((plusp (length matches))
            (format nil "extension connected (~a)~@[; also polling: ~a~]"
-                   (profiles-summary mine)
+                   (profiles-summary matches)
                    (and others (profiles-summary others))))
+          ((and target-profile (plusp (length profiles)))
+           (profile-not-polling-text chosen target-profile profiles))
           ((plusp (length others))
            (wrong-browser-text chosen profiles))
           (t "extension connected"))))
 
-(defun extension-status-text (profiles chosen connected)
-  "One status phrase for PROFILES under CHOSEN, or NIL when nothing polls and
-CONNECTED is false. Multiple profiles of CHOSEN are refused; another browser
-polling while CHOSEN is not names the fix."
-  (let ((mine (profiles-of-browser profiles chosen)))
-    (cond ((< 1 (length mine)) (profiles-line mine))
-          ((plusp (length profiles)) (connected-text profiles chosen))
-          (connected "extension connected")
-          (t nil))))
-
-(defun status-connected-text (profiles chosen client-name age)
-  "The `extension:' line a surface status shows for PROFILES under CHOSEN,
-naming the connected poller's browser and profile."
-  (let ((mine (profiles-of-browser profiles chosen)))
-    (cond ((< 1 (length mine)) (profiles-line mine))
-          ((plusp (length mine))
-           (let ((others (remove-if (lambda (profile) (string-equal (second profile) chosen))
-                                    profiles)))
+(defun status-connected-text (profiles chosen client-name age &optional profile)
+  "The `extension:' line a surface status shows for PROFILES under CHOSEN (and
+optional PROFILE), naming the connected poller's browser and profile."
+  (let* ((target-profile (normalize-profile profile))
+         (matches (if target-profile
+                      (matching-profiles profiles chosen target-profile)
+                      (profiles-of-browser profiles chosen))))
+    (cond ((and target-profile (< 1 (length matches)))
+           (ambiguous-profile-text chosen target-profile matches))
+          ((and (null target-profile) (< 1 (length matches)))
+           (profiles-line matches))
+          ((plusp (length matches))
+           (let ((others (remove-if (lambda (entry) (member entry matches :test #'eq)) profiles)))
              (if (null others)
                  (format nil "connected (~a; ~a, last poll ~ds ago)"
-                         (or client-name "unnamed") (profiles-summary mine) (or age 0))
+                         (or client-name "unnamed") (profiles-summary matches) (or age 0))
                  (format nil "connected (~a); also polling: ~a"
-                         (profiles-summary mine) (profiles-summary others)))))
+                         (profiles-summary matches) (profiles-summary others)))))
+          ((and target-profile (plusp (length profiles)))
+           (profile-not-polling-text chosen target-profile profiles))
           ((plusp (length profiles)) (wrong-browser-text chosen profiles))
           (t (format nil "connected (~a, last poll ~ds ago)"
                      (or client-name "unnamed") (or age 0))))))
@@ -512,18 +603,20 @@ naming the connected poller's browser and profile."
 
 (defun take-pending-for (bridge poller browser)
   "Pop and return the oldest queued command deliverable to POLLER of BROWSER,
-else NIL. A targeted command needs the exact profile instance; an untargeted
-one needs BROWSER to have at most one live profile. Call with BRIDGE's lock held."
+else NIL. A targeted command needs a single unambiguous profile match for
+POLLER's instance; an untargeted one needs BROWSER to have at most one live
+profile. Call with BRIDGE's lock held."
   (let* ((instance (poller-instance poller))
          (profiles (%live-profiles bridge))
          (mine (profiles-of-browser profiles browser))
          (single (<= (length mine) 1))
-         (legacy (poller-browser-unknown-p poller))
          (pending (find-if (lambda (candidate)
-                             (and (or (string-equal (pending-browser candidate) browser)
-                                      legacy)
+                             (and (string-equal (pending-browser candidate) browser)
                                   (if (pending-profile candidate)
-                                      (equal (pending-profile candidate) instance)
+                                      (let ((matches (matching-profiles profiles browser
+                                                                        (pending-profile candidate))))
+                                        (and (= 1 (length matches))
+                                             (equal (first (first matches)) instance)))
                                       single)))
                            bridge.queue)))
     (when pending
@@ -541,17 +634,21 @@ one needs BROWSER to have at most one live profile. Call with BRIDGE's lock held
 Call with BRIDGE's lock held."
   (let ((wakers '()))
     (maphash (lambda (instance poller)
-               (when (and (or (string-equal (poller-browser poller) browser)
-                              (poller-browser-unknown-p poller))
-                          (or (null profile) (equal instance profile))
+               (when (and (string-equal (poller-browser poller) browser)
+                          (or (null profile)
+                              (equal instance profile)
+                              (and (plusp (length instance))
+                                   (uiop:string-prefix-p profile instance)))
                           (poller-waker poller))
                  (push (poller-waker poller) wakers)))
              bridge.instances)
     wakers))
 
-(defun %settle-pending (bridge pending &key (result nil result-p) (error-text nil error-p))
+(defun %settle-pending (bridge pending &key (result nil result-p) (error-text nil error-p)
+                                            refresh-seen)
   "Settle PENDING once: record RESULT/ERROR-TEXT if given, remove it from the
-pending table and queue, decrement its poller's in-flight count, and signal its
+pending table and queue, decrement its poller's in-flight count, refresh the
+poller's seen time when REFRESH-SEEN is true (a live /result), and signal its
 DONE semaphore once. Call with BRIDGE's lock held."
   (unless (pending-settled-p pending)
     (setf (pending-settled-p pending) t)
@@ -561,16 +658,19 @@ DONE semaphore once. Call with BRIDGE's lock held."
     (setf (bridge-queue bridge) (delete pending (bridge-queue bridge)))
     (let ((poller (pending-poller pending)))
       (when poller
-        (setf (poller-in-flight poller) (max 0 (1- (poller-in-flight poller)))
-              (poller-seen poller) (get-universal-time))))
+        (setf (poller-in-flight poller) (max 0 (1- (poller-in-flight poller))))
+        (when refresh-seen
+          (let ((now (get-universal-time)))
+            (setf (poller-seen poller) now
+                  (gethash (poller-browser poller) (bridge-browser-seen bridge)) now)))))
     (bt2:signal-semaphore (pending-done pending))
     t))
 
 (defun bridge-send (bridge action params &key (timeout *send-timeout-seconds*) browser profile)
   "Hand ACTION/PARAMS to the extension and return its decoded result. A
 command goes only to a poller of BRIDGE's preferred browser (or BROWSER when
-given), and to PROFILE's exact instance when that is non-NIL; another
-browser's or profile's poll waits for its own commands."
+given), and to PROFILE's exact instance (or unambiguous prefix) when that is
+non-NIL; another browser's or profile's poll waits for its own commands."
   (when (relay-p bridge)
     (return-from bridge-send
       (relay-send bridge action params :timeout timeout
@@ -587,13 +687,20 @@ browser's or profile's poll waits for its own commands."
   (let* ((target (normalize-browser (or browser (preferred-browser bridge))))
          (target-profile (normalize-profile profile))
          (profiles (live-profiles bridge))
-         (mine (profiles-of-browser profiles target)))
+         (mine (profiles-of-browser profiles target))
+         (resolved-profile target-profile))
     (if target-profile
-        (when (and (not (profile-live-p profiles target target-profile))
-                   (plusp (length profiles)))
-          (error 'chrome-command-failed
-                 :action action
-                 :detail (profile-not-polling-text target target-profile profiles)))
+        (let ((matches (matching-profiles profiles target target-profile)))
+          (cond ((< 1 (length matches))
+                 (error 'chrome-command-failed
+                        :action action
+                        :detail (ambiguous-profile-text target target-profile matches)))
+                ((= 1 (length matches))
+                 (setf resolved-profile (first (first matches))))
+                ((plusp (length profiles))
+                 (error 'chrome-command-failed
+                        :action action
+                        :detail (profile-not-polling-text target target-profile profiles)))))
         (progn
           (when (< 1 (length mine))
             (error 'chrome-command-failed
@@ -606,7 +713,7 @@ browser's or profile's poll waits for its own commands."
     (let ((pending (%make-pending :id (nlk:make-durable-id "chrome")
                                   :action action
                                   :browser target
-                                  :profile target-profile
+                                  :profile resolved-profile
                                   :params (or params (nlk:make-json-object)))))
       (nlk:with-cleanup ((bt2:with-lock-held ((bridge-lock bridge))
                            (%settle-pending bridge pending)))
@@ -615,70 +722,89 @@ browser's or profile's poll waits for its own commands."
                            (error 'chrome-offline))
                          (setf (gethash pending.id bridge.pending) pending
                                bridge.queue (append bridge.queue (list pending)))
-                         (wake-pollers bridge target target-profile)))
+                         (wake-pollers bridge target resolved-profile)))
           (bt2:signal-semaphore waker))
-        (cond
-          ((or (bt2:wait-on-semaphore (pending-done pending) :timeout timeout)
-               (bt2:with-lock-held ((bridge-lock bridge)) (pending-settled-p pending)))
-           (if pending.error-text
-               (error 'chrome-command-failed
-                      :action action :detail pending.error-text)
-               pending.result))
-          (t
-           ;; pi-chrome's three timeout classes: delivered, not polling, not picked up.
-           (let* ((age (poll-age-seconds bridge target))
-                  (profiles (live-profiles bridge))
-                  (mine (profiles-of-browser profiles target)))
-             (error 'chrome-timeout
-                    :detail
-                    (cond
-                      ((pending-delivered-at pending)
-                       (format nil "Timed out after ~as: the ~a~@[ profile '~a'~] extension received the ~
-                                         command but never returned a result. The action may be ~
-                                         long-running, or the result post failed. Run /chrome ~
-                                         doctor; if it persists, reload 'Nodecode Chrome Connector' at ~
-                                         ~a."
-                               timeout (browser-label target) target-profile (extension-page target)))
-                      ((and target-profile (not (profile-live-p profiles target target-profile)))
-                       (if (plusp (length profiles))
-                           (format nil "Timed out after ~as: ~a" timeout
-                                   (profile-not-polling-text target target-profile profiles))
-                           (format nil "Timed out after ~as: the ~a profile '~a' extension is not polling ~
-                                         (last seen ~a). Install it from /chrome, then load the folder it ~
-                                         names at ~a and keep that browser window open."
-                                   timeout (browser-label target) target-profile
-                                   (if age (format nil "~ds ago" age) "never")
-                                   (extension-page target))))
-                      ((< 1 (length mine))
-                       (format nil "Timed out after ~as: ~a" timeout
-                               (two-profiles-text target mine bridge.name)))
-                      ((and (zerop (length mine)) (plusp (length profiles)))
-                       (format nil "Timed out after ~as: ~a"
-                               timeout (wrong-browser-text target profiles)))
-                      ((and (or (null age) (> age 60)) (foreign-polling-p bridge))
-                       (format nil "Timed out after ~as: ~a has '~a' polling instead of ~
-                                         '~a'. Remove it at ~a, then install ~
-                                         this one from /chrome."
-                               timeout (browser-label target) bridge.foreign-name bridge.name
-                               (extension-page target)))
-                      ((and (or (null age) (> age 60)) (unauthorized-polling-p bridge))
-                       (format nil "Timed out after ~as: an extension is polling without this ~
-                                         bridge's secret, most likely a build from before it. Reload ~
-                                         'Nodecode Chrome Connector' at ~a, or install ~
-                                         it from /chrome and load the folder it names."
-                               timeout (extension-page target)))
-                      ((or (null age) (> age 60))
-                       (format nil "Timed out after ~as: the ~a extension is not polling ~
-                                         (last seen ~a). Install it from /chrome, then load the folder it ~
-                                         names at ~a and keep that browser window open."
-                               timeout (browser-label target) (if age (format nil "~ds ago" age) "never")
-                               (extension-page target)))
-                      (t
-                       (format nil "Timed out after ~as: the ~a extension is polling ~
-                                         (last seen ~ds ago) but did not pick up this command in ~
-                                         time. Retry; if it persists, reload 'Nodecode Chrome Connector' ~
-                                         at ~a."
-                               timeout (browser-label target) age (extension-page target))))))))))))
+        (let ((settled-by-peer
+                (or (bt2:wait-on-semaphore (pending-done pending) :timeout timeout)
+                    (bt2:with-lock-held ((bridge-lock bridge))
+                      ;; Atomically claim timeout before classifying so a late /result
+                      ;; never gets HTTP 200 after the caller decided it timed out.
+                      (if (pending-settled-p pending)
+                          t
+                          (progn
+                            (%settle-pending bridge pending)
+                            nil))))))
+          (cond
+            (settled-by-peer
+             (if pending.error-text
+                 (error 'chrome-command-failed
+                        :action action :detail pending.error-text)
+                 pending.result))
+            (t
+             ;; pi-chrome's three timeout classes: delivered, not polling, not picked up.
+             (let* ((age (poll-age-seconds bridge target))
+                    (profiles (live-profiles bridge))
+                    (mine (profiles-of-browser profiles target))
+                    (target-matches (and target-profile
+                                         (matching-profiles profiles target target-profile))))
+               (error 'chrome-timeout
+                      :detail
+                      (cond
+                        ((pending-delivered-at pending)
+                         (format nil "Timed out after ~as: the ~a~@[ profile '~a'~] extension received the ~
+                                           command but never returned a result. The action may be ~
+                                           long-running, or the result post failed. Run /chrome ~
+                                           doctor; if it persists, reload 'Nodecode Chrome Connector' at ~
+                                           ~a."
+                                 timeout (browser-label target) target-profile (extension-page target)))
+                        ((and target-profile (< 1 (length target-matches)))
+                         (format nil "Timed out after ~as: ~a" timeout
+                                 (ambiguous-profile-text target target-profile target-matches)))
+                        ((and target-profile (zerop (length target-matches)))
+                         (if (plusp (length profiles))
+                             (format nil "Timed out after ~as: ~a" timeout
+                                     (profile-not-polling-text target target-profile profiles))
+                             (format nil "Timed out after ~as: the ~a profile '~a' extension is not polling ~
+                                           (last seen ~a). Install it from /chrome, then load the folder it ~
+                                           names at ~a and keep that browser window open."
+                                     timeout (browser-label target) target-profile
+                                     (if age (format nil "~ds ago" age) "never")
+                                     (extension-page target))))
+                        ((and (null target-profile) (< 1 (length mine)))
+                         (format nil "Timed out after ~as: ~a" timeout
+                                 (two-profiles-text target mine bridge.name)))
+                        ((and (null target-profile) (zerop (length mine)) (plusp (length profiles)))
+                         (format nil "Timed out after ~as: ~a"
+                                 timeout (wrong-browser-text target profiles)))
+                        ((and (or (null age) (> age 60)) (foreign-polling-p bridge))
+                         (format nil "Timed out after ~as: ~a has '~a' polling instead of ~
+                                           '~a'. Remove it at ~a, then install ~
+                                           this one from /chrome."
+                                 timeout (browser-label target) bridge.foreign-name bridge.name
+                                 (extension-page target)))
+                        ((and (zerop (length mine)) (foreign-origin-polling-p bridge))
+                         (format nil "Timed out after ~as: another extension copy tried this bridge ~
+                                           with the same secret and was refused. Remove duplicate ~
+                                           copies at ~a, then keep only the one loaded from /chrome."
+                                 timeout (extension-page target)))
+                        ((and (or (null age) (> age 60)) (unauthorized-polling-p bridge))
+                         (format nil "Timed out after ~as: an extension is polling without this ~
+                                           bridge's secret, most likely a build from before it. Reload ~
+                                           'Nodecode Chrome Connector' at ~a, or install ~
+                                           it from /chrome and load the folder it names."
+                                 timeout (extension-page target)))
+                        ((or (null age) (> age 60))
+                         (format nil "Timed out after ~as: the ~a extension is not polling ~
+                                           (last seen ~a). Install it from /chrome, then load the folder it ~
+                                           names at ~a and keep that browser window open."
+                                 timeout (browser-label target) (if age (format nil "~ds ago" age) "never")
+                                 (extension-page target)))
+                        (t
+                         (format nil "Timed out after ~as: the ~a extension is polling ~
+                                           (last seen ~ds ago) but did not pick up this command in ~
+                                           time. Retry; if it persists, reload 'Nodecode Chrome Connector' ~
+                                           at ~a."
+                                 timeout (browser-label target) age (extension-page target)))))))))))))
 
 ;;; --- request plumbing -----------------------------------------------------
 
@@ -769,7 +895,11 @@ with POLL, created)."
          (name (nlk:when-let (raw (cdr (assoc "name" params :test #'string=)))
                  (handler-case (quri:url-decode raw :lenient t)
                    (error () raw))))
-         (instance (or (cdr (assoc "instance" params :test #'string=)) ""))
+         (raw-instance (cdr (assoc "instance" params :test #'string=)))
+         (instance (if raw-instance
+                       (handler-case (quri:url-decode raw-instance :lenient t)
+                         (error () raw-instance))
+                       ""))
          (raw-browser (cdr (assoc "browser" params :test #'string=)))
          (browser (and raw-browser
                        (handler-case (quri:url-decode raw-browser :lenient t)
@@ -781,17 +911,15 @@ with POLL, created)."
                  (id (cond (browser (normalize-browser browser))
                            (known (poller-browser known))
                            (t "chrome")))
-                 (poller (or known (and poll (%make-poller :browser id :instance instance
-                                                           :browser-unknown-p (null browser))))))
-            (setf bridge.last-seen now
-                  (gethash id bridge.browser-seen) now
-                  (bridge-client-browser bridge) id)
+                 (poller (or known (and poll (%make-poller :browser id :instance instance)))))
+            (setf bridge.last-seen now)
+            (when (or poll browser known)
+              (setf (gethash id bridge.browser-seen) now
+                    (bridge-client-browser bridge) id))
             (when poller
               (setf (poller-seen poller) now
                     (poller-browser poller) id
-                    (poller-instance poller) instance)
-              (when (or browser (null known))
-                (setf (poller-browser-unknown-p poller) (null browser))))
+                    (poller-instance poller) instance))
             (when name (setf bridge.client-name name))
             (when poll
               ;; A newer poll of this instance supersedes the old handler.
@@ -872,7 +1000,9 @@ with POLL, created)."
                                    "chromeProfiles" (length profiles)
                                    "browsers" (status-browsers-json profiles)
                                    "instances" (status-instances-json profiles)
-                                   "foreignClient" (or bridge.foreign-name :null)
+                                   "foreignClient" (or (and (foreign-polling-p bridge)
+                                                            bridge.foreign-name)
+                                                       :null)
                                    "foreignOriginSeenAt" (or bridge.foreign-origin-seen :null)
                                    "unauthorizedPollAt" (or bridge.unauthorized-seen :null)
                                    "queuedCommands" (length bridge.queue)
@@ -964,10 +1094,12 @@ with POLL, created)."
                         (nlk:when-let (pending (gethash id bridge.pending))
                           (if (nlk:json-value body :boolean "ok")
                               (%settle-pending bridge pending
-                                               :result (nlk:json-value body :any "result"))
+                                               :result (nlk:json-value body :any "result")
+                                               :refresh-seen t)
                               (%settle-pending bridge pending
                                                :error-text (or (nlk:json-value body :text "error")
-                                                               "Chrome extension command failed")))))))
+                                                               "Chrome extension command failed")
+                                               :refresh-seen t))))))
                 (if settled
                     (apply #'json-response 200 (nlk:json-object "ok" t) cors)
                     (refusal 404 "unknown command id" cors)))))))
@@ -1075,15 +1207,25 @@ and on takeover."
           relay)))))
 
 (defun set-bridge-browser (bridge browser)
-  "Point BRIDGE (a bridge or relay) at BROWSER for its next commands; a relay
-carries it to the owner and on takeover. Serialized under *BRIDGE-LOCK*."
+  "Point BRIDGE (a bridge or relay, or *BRIDGE* when BRIDGE is NIL) at BROWSER
+for its next commands; a relay carries it to the owner and on takeover.
+Serialized under *BRIDGE-LOCK*; if BRIDGE is a relay that already stood down
+for a live *BRIDGE* on the same port, that live bridge is updated too."
   (let ((id (normalize-browser browser)))
-    (when bridge
-      (bt2:with-lock-held (*bridge-lock*)
-        (if (relay-p bridge)
-            (setf (relay-browser bridge) id)
-            (bt2:with-lock-held ((bridge-lock bridge))
-              (setf (bridge-browser bridge) id)))))
+    (bt2:with-lock-held (*bridge-lock*)
+      (let ((target (or bridge *bridge*)))
+        (when target
+          (if (relay-p target)
+              (progn
+                (setf (relay-browser target) id)
+                (when (and (relay-stopping-p target)
+                           *bridge* (bridge-p *bridge*)
+                           (eql (bridge-port *bridge*) (relay-port target))
+                           (not (bridge-stopping-p *bridge*)))
+                  (bt2:with-lock-held ((bridge-lock *bridge*))
+                    (setf (bridge-browser *bridge*) id))))
+              (bt2:with-lock-held ((bridge-lock target))
+                (setf (bridge-browser target) id))))))
     id))
 
 (defun watch-port (relay)
@@ -1123,7 +1265,11 @@ carries it to the owner and on takeover. Serialized under *BRIDGE-LOCK*."
 
 (defun close-bridge ()
   "Stop the one live bridge or relay, if there is one."
-  (nlk:when-let (bridge (bt2:with-lock-held (*bridge-lock*) (shiftf *bridge* nil)))
+  (nlk:when-let (bridge (bt2:with-lock-held (*bridge-lock*)
+                          (let ((current (shiftf *bridge* nil)))
+                            (when (relay-p current)
+                              (setf (relay-stopping-p current) t))
+                            current)))
     (stop-bridge bridge)))
 
 (defun relay-url (relay path)
@@ -1144,9 +1290,12 @@ carries it to the owner and on takeover. Serialized under *BRIDGE-LOCK*."
           relay.port))
 
 (defun relay-transport-error-p (condition)
-  "Whether CONDITION is the owner's connection going away or breaking mid-exchange."
-  (or (typep condition 'usocket:socket-error)
-      (typep condition 'stream-error)))
+  "Whether CONDITION is the owner's connection going away or breaking mid-exchange.
+Socket timeouts never retry: the owner may already have delivered the command."
+  (and (not (typep condition 'usocket:timeout-error))
+       (or (typep condition 'usocket:socket-error)
+           (typep condition 'sb-bsd-sockets:socket-error)
+           (typep condition 'stream-error))))
 
 (defun relay-capability-p (status capability)
   "Whether the owner's /status advertises CAPABILITY (absent on older builds)."
@@ -1178,26 +1327,16 @@ signalling what the owner's own send signalled. BROWSER and PROFILE ride in
 the request body; the owner targets them for this command, and takes them over
 as its own target when the port is reclaimed. An owner gone or reset, the port
 is taken over and the command sent from here; a takeover lost to another owner
-retries once against that new owner. A relay that stood down while *BRIDGE* is
-now a live bridge forwards to it transparently."
+retries once against that new owner (re-checking its secret and capabilities).
+A relay that stood down while *BRIDGE* is now a live bridge forwards to it
+transparently."
   (let* ((browser (normalize-browser (or browser (preferred-browser relay))))
          (profile (normalize-profile profile)))
-    (when (bt2:with-lock-held (*bridge-lock*) relay.stopping-p)
-      (let ((live (bt2:with-lock-held (*bridge-lock*) *bridge*)))
-        (if (and live (not (relay-p live))
-                 (eql (bridge-port live) (relay-port relay))
-                 (not (bridge-stopping-p live)))
-            (return-from relay-send
-              (bridge-send live action params :timeout timeout
-                           :browser browser :profile profile))
-            (error 'chrome-offline))))
-    (when (or profile (not (string-equal browser "chrome")))
-      ;; A non-default target needs an owner that routes it; an older owner
-      ;; would silently run Chrome with no profile instead.
-      (multiple-value-bind (owner accepted) (relay-owner relay)
-        (declare (ignore accepted))
-        (check-relay-target relay owner action browser profile)))
-    (flet ((post ()
+    (flet ((live-replacement (candidate)
+             (and candidate (bridge-p candidate)
+                  (eql (bridge-port candidate) (relay-port relay))
+                  (not (bridge-stopping-p candidate))))
+           (post ()
              (nlk:http :post (relay-url relay "/command")
                        :headers (list (cons "authorization" (format nil "Bearer ~a" relay.secret))
                                       (cons "content-type" "application/json"))
@@ -1210,49 +1349,66 @@ now a live bridge forwards to it transparently."
                        ;; The owner holds the exchange for the whole send.
                        :timeout (+ timeout 10) :connect-timeout 5)))
       (loop with retried = nil
-            do (let ((reply
+            do (multiple-value-bind (stopping live)
+                   (bt2:with-lock-held (*bridge-lock*) (values relay.stopping-p *bridge*))
+                 (when stopping
+                   (if (live-replacement live)
+                       (return-from relay-send
+                         (bridge-send live action params :timeout timeout
+                                      :browser browser :profile profile))
+                       (error 'chrome-offline))))
+               (multiple-value-bind (owner accepted) (relay-owner relay)
+                 (when owner
+                   (unless accepted
+                     (error 'chrome-offline :detail (refused-secret-text relay)))
+                   (check-relay-target relay owner action browser profile)))
+               (let ((reply
                        (handler-case (multiple-value-list (post))
-                         (sb-sys:deadline-timeout ()
-                           (return-from relay-send
-                             (error 'chrome-timeout
-                                    :detail (format nil "Timed out after ~as: the process serving ~
-                                                         127.0.0.1:~d did not answer."
-                                                    timeout relay.port))))
-                         (condition (condition)
+                         ((or sb-sys:deadline-timeout usocket:timeout-error) () :timeout)
+                         (error (condition)
                            (if (relay-transport-error-p condition)
                                :transport
                                (error condition))))))
-                 (if (eq reply :transport)
-                     (let ((now (take-over relay)))
-                       (cond
-                         ((and now (not (relay-p now)) (not (bridge-stopping-p now)))
+                 (cond
+                   ((eq reply :timeout)
+                    (error 'chrome-timeout
+                           :detail (format nil "Timed out after ~as: the process serving ~
+                                                127.0.0.1:~d did not answer."
+                                           timeout relay.port)))
+                   ((eq reply :transport)
+                    (let ((now (take-over relay)))
+                      (cond
+                        ((live-replacement now)
+                         (return-from relay-send
+                           (bridge-send now action params :timeout timeout
+                                        :browser browser :profile profile)))
+                        ((bt2:with-lock-held (*bridge-lock*) relay.stopping-p)
+                         (error 'chrome-offline))
+                        (retried
+                         (error 'chrome-offline
+                                :detail (format nil "The process serving 127.0.0.1:~d is gone ~
+                                                   and another owns the port; retry."
+                                                relay.port)))
+                        (t (setf retried t)))))
+                   (t
+                    (destructuring-bind (text status &rest ignored) reply
+                      (declare (ignore ignored))
+                      (let ((body (ignore-errors (nlk:decode-json text))))
+                        (flet ((field (key) (and (hash-table-p body) (nlk:json-value body :text key))))
                           (return-from relay-send
-                            (bridge-send now action params :timeout timeout
-                                         :browser browser :profile profile)))
-                         (retried
-                          (error 'chrome-offline
-                                 :detail (format nil "The process serving 127.0.0.1:~d is gone ~
-                                                    and another owns the port; retry."
-                                                 relay.port)))
-                         (t (setf retried t))))
-                     (destructuring-bind (text status &rest ignored) reply
-                       (declare (ignore ignored))
-                       (let ((body (ignore-errors (nlk:decode-json text))))
-                         (flet ((field (key) (and (hash-table-p body) (nlk:json-value body :text key))))
-                           (return-from relay-send
-                             (cond
-                               ((and (eql status 200) (hash-table-p body))
-                                (nlk:json-value body :any "result"))
-                               ((eql status 401)
-                                (error 'chrome-offline :detail (refused-secret-text relay)))
-                               (t
-                                (let ((detail (or (field "detail") (field "error")
-                                                  (format nil "the bridge on 127.0.0.1:~d answered HTTP ~d"
-                                                          relay.port status))))
-                                  (nlk:dispatch (field "kind") equal
-                                    ("timeout" (error 'chrome-timeout :detail detail))
-                                    ("offline" (error 'chrome-offline :detail detail))
-                                    (t (error 'chrome-command-failed :action action :detail detail))))))))))))))))
+                            (cond
+                              ((and (eql status 200) (hash-table-p body))
+                               (nlk:json-value body :any "result"))
+                              ((eql status 401)
+                               (error 'chrome-offline :detail (refused-secret-text relay)))
+                              (t
+                               (let ((detail (or (field "detail") (field "error")
+                                                 (format nil "the bridge on 127.0.0.1:~d answered HTTP ~d"
+                                                         relay.port status))))
+                                 (nlk:dispatch (field "kind") equal
+                                   ("timeout" (error 'chrome-timeout :detail detail))
+                                   ("offline" (error 'chrome-offline :detail detail))
+                                   (t (error 'chrome-command-failed :action action :detail detail)))))))))))))))))
 
 (defun relay-owner (relay)
   "What the process serving RELAY's port says => (values STATUS ACCEPTED):

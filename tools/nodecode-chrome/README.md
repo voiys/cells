@@ -74,9 +74,10 @@ extension loaded at once; `/chrome browser` re-points the running bridge.
 
 Within the chosen browser, load the extension in one profile, or in several
 and pick which one each call or session drives. Profiles of that browser
-share its name and secret; each reports a `?instance=` id (kept in the
-extension's own storage), and that id is the profile target. While two
-profiles of the chosen browser poll and nothing targets one, every command
+share its name and secret; each reports a `?instance=` UUID (kept in the
+extension's own storage), and either the full UUID or its unambiguous short
+prefix (shown in status and errors) is the profile target. While two profiles
+of the chosen browser poll and nothing targets one, every untargeted command
 is refused with the fix, and **Status** names both. Set `chrome.profile` for
 the home's default target, or `/chrome profile <id>` for this session's own
 (cleared back to the home choice with `/chrome profile auto`); status names

@@ -22,7 +22,7 @@ VARIABLES
   h2RelayBrowser, \* browser on h2's relay record
   h2OwnerBrowser, \* browser on h2's bridge record once it takes over
   callerPc,       \* "idle" | "read_relay" | "done_ok" | "done_offline"
-  switchPc,       \* "idle" | "done"
+  switchPc,       \* "idle" | "captured_relay" | "done"
   desiredBrowser
 
 vars == <<folderLock, diskExtVer, diskSecret, pc, secret, role, owner, ownerVer,
@@ -124,14 +124,25 @@ CallerSend ==
   /\ UNCHANGED <<folderLock, diskExtVer, diskSecret, pc, secret, role, owner, ownerVer,
                  h2RelayBrowser, h2OwnerBrowser, switchPc, desiredBrowser>>
 
-\* Proposed save-browser / set-bridge-browser: takes *bridge-lock* and mutates current *bridge*
+\* A caller may capture a relay ref unlocked before calling set-bridge-browser.
+Home2SwitchCaptureRelay ==
+  /\ pc[2] = "running"
+  /\ role[2] = "relay"
+  /\ switchPc = "idle"
+  /\ switchPc' = "captured_relay"
+  /\ UNCHANGED <<folderLock, diskExtVer, diskSecret, pc, secret, role, owner, ownerVer,
+                 h2RelayBrowser, h2OwnerBrowser, callerPc, desiredBrowser>>
+
+\* set-bridge-browser / save-browser under *bridge-lock*: if a captured relay
+\* already stood down for the live bridge on the same port, updates the live
+\* bridge too so a browser switch racing takeover never drops.
 Home2SwitchBrowser ==
   /\ pc[2] = "running"
-  /\ switchPc = "idle"
+  /\ switchPc \in {"idle", "captured_relay"}
   /\ desiredBrowser' = "brave"
   /\ IF role[2] = "owner"
      THEN /\ h2OwnerBrowser' = "brave"
-          /\ UNCHANGED h2RelayBrowser
+          /\ h2RelayBrowser' = IF switchPc = "captured_relay" THEN "brave" ELSE h2RelayBrowser
      ELSE /\ h2RelayBrowser' = "brave"
           /\ UNCHANGED h2OwnerBrowser
   /\ switchPc' = "done"
@@ -146,6 +157,7 @@ Next ==
   \/ CallerReadRelay
   \/ Home2TakeOver
   \/ CallerSend
+  \/ Home2SwitchCaptureRelay
   \/ Home2SwitchBrowser
 
 Spec == Init /\ [][Next]_vars

@@ -88,7 +88,7 @@ numbers and strings ride as they are."
 (defun home-scope ()
   "A short stable digest of this home's directory, scoping extension keys."
   (let ((home (ignore-errors (namestring (truename (nlk:home))))))
-    (subseq (nlk:sha256-text (or home "home")) 0 8)))
+    (nlk:short-digest (or home "home") 8)))
 
 (defun session-key-for (session-id)
   "The extension sessionKey for SESSION-ID in this home."
@@ -148,7 +148,8 @@ numbers and strings ride as they are."
     (when (stringp text)
       (let ((trimmed (string-downcase
                       (string-trim '(#\Space #\Tab #\Newline #\Return) text))))
-        (when (plusp (length trimmed)) trimmed)))))
+        (when (and (plusp (length trimmed)) (browser-entry trimmed))
+          trimmed)))))
 
 (defun session-target-profile (&optional (session-id nlk:*scribe-session-id*))
   "SESSION-ID's chrome:profile override, or NIL when it inherits."
@@ -176,14 +177,28 @@ numbers and strings ride as they are."
                          (session-target-profile session-id)
                          *profile*)))
 
+(defun effective-browser (session-id &optional bridge)
+  "The browser id SESSION-ID's actions target: session override > bridge
+preference > *BROWSER*."
+  (normalize-browser (or (and (stringp session-id) (session-target-browser session-id))
+                         (and bridge (preferred-browser bridge))
+                         *browser*)))
+
+(defun effective-profile (session-id)
+  "The profile instance id SESSION-ID's actions target: session override > *PROFILE*."
+  (normalize-profile (or (and (stringp session-id) (session-target-profile session-id))
+                         *profile*)))
+
 (defun use (&key (browser nil browser-p) (profile nil profile-p)
               &aux (session-id nlk:*scribe-session-id*))
   "Target BROWSER and/or PROFILE for this session's Chrome actions; passing
 NIL for one clears that override. Returns the session's target as text."
   (unless (and (stringp session-id) (nlk:store-open-p))
     (error "chrome:use needs a bound session and an open store (session ~s)" session-id))
-  (when browser-p (set-session-browser session-id browser))
-  (when profile-p (set-session-profile session-id profile))
+  (let ((validated-browser (when browser-p (validate-browser-id browser)))
+        (validated-profile (when profile-p (validate-profile-id profile))))
+    (when browser-p (set-session-browser session-id validated-browser))
+    (when profile-p (set-session-profile session-id validated-profile)))
   (format nil "Chrome target for this session: ~a~@[ (profile ~a)~]~@[ (browser override)~]~@[ (profile override)~]"
           (resolve-target-browser nil session-id)
           (resolve-target-profile nil session-id)
@@ -365,75 +380,94 @@ real input layer. :snapshot t returns a fresh snapshot after the click."
   "A status warning when NAME is another extension polling the bridge port."
   (and name (format nil "another extension '~a' is polling the port too" name)))
 
+(defun foreign-origin-note (&optional (browser *browser*))
+  "A status warning when another extension copy tried this bridge with the same secret."
+  (format nil "another extension copy tried this bridge with the same secret and was refused; ~
+               remove duplicate copies at ~a"
+          (extension-page browser)))
+
+(defun status-extension-line (profiles chosen target-profile connected age client-name warnings
+                              &key foreign-origin-p)
+  "The `extension:' line for PROFILES under CHOSEN browser and optional TARGET-PROFILE."
+  (let ((matches (if target-profile
+                     (matching-profiles profiles chosen target-profile)
+                     (profiles-of-browser profiles chosen))))
+    (cond ((and target-profile (< 1 (length matches)))
+           (ambiguous-profile-text chosen target-profile matches))
+          ((and (null target-profile) (< 1 (length matches)))
+           (profiles-line matches))
+          ((and target-profile (zerop (length matches)) (plusp (length profiles)))
+           (profile-not-polling-text chosen target-profile profiles))
+          ((and (null target-profile) (zerop (length matches)) (plusp (length profiles)))
+           (wrong-browser-text chosen profiles))
+          ((null age)
+           (format nil "never polled: ~a"
+                   (if foreign-origin-p
+                       (foreign-origin-note chosen)
+                       (diagnosis-next-step (browser-diagnosis chosen)))))
+          (connected
+           (if warnings
+               (format nil "connected (~a, last poll ~ds ago)~@[; ~{~a~^; ~}~]"
+                       (or client-name "unnamed") (or age 0) warnings)
+               (status-connected-text profiles chosen client-name age target-profile)))
+          (foreign-origin-p
+           (format nil "not polling (last seen ~ds ago): ~a" age (foreign-origin-note chosen)))
+          (t (format nil "not polling (last seen ~ds ago): ~a" age
+                     (diagnosis-next-step (browser-diagnosis chosen)))))))
+
 (defun status (&key (session-id nlk:*scribe-session-id*) &aux (bridge (live-bridge)))
   "Bridge, extension and this session's background default, as text."
   (with-output-to-string (out)
-    (cond
-      ((null bridge)
-       (format out "bridge: not running (cell not started)~%"))
-      ((relay-p bridge)
-       (multiple-value-bind (owner accepted) (relay-owner bridge)
-         (cond
-           (accepted
-            (let* ((seen (and owner (nlk:json-value owner :number "lastSeenAt")))
-                   (age (and seen (- (get-universal-time) seen)))
-                   (profiles (status-profiles owner)))
-              (format out "bridge: ~a, served by another process; this one relays to it ~
-                           (advertising extension ~a; browser ~a)~%extension: ~a~%"
-                      (bridge-url bridge) (or (and owner (nlk:json-value owner :text "version")) "?")
-                      (browser-label (preferred-browser bridge))
-                      (let ((chosen (preferred-browser bridge))
-                            (mine (profiles-of-browser profiles (preferred-browser bridge))))
-                        (cond ((< 1 (length mine)) (profiles-line mine))
-                              ((and (zerop (length mine)) (plusp (length profiles)))
-                               (wrong-browser-text chosen profiles))
-                              ((null age)
-                               (format nil "never polled: ~a"
-                                       (diagnosis-next-step (browser-diagnosis chosen))))
-                              ((nlk:json-value owner :boolean "connected")
-                               (let ((warnings (append (connected-warnings chosen)
-                                                       (when (nlk:json-value owner :text "foreignClient")
-                                                         (list (foreign-client-note
-                                                                (nlk:json-value owner :text "foreignClient")))))))
-                                 (if warnings
-                                     (format nil "connected (~a, last poll ~ds ago)~@[; ~{~a~^; ~}~]"
-                                             (or (nlk:json-value owner :text "clientName") "unnamed")
-                                             (or age 0) warnings)
-                                     (status-connected-text profiles chosen
-                                                            (nlk:json-value owner :text "clientName")
-                                                            age))))
-                              (t (format nil "not polling (last seen ~ds ago): ~a" age
-                                         (diagnosis-next-step (browser-diagnosis chosen)))))))))
-           (owner (format out "bridge: ~a~%" (refused-secret-text bridge)))
-           (t (format out "bridge: ~a is held by a process that is not a Chrome bridge~%"
-                      (bridge-url bridge))))))
-      (t
-       (let* ((age (poll-age-seconds bridge))
-              (profiles (live-profiles bridge))
-              (ours (profiles-of-browser profiles (preferred-browser bridge))))
-         (format out "bridge: ~a (advertising extension ~a; browser ~a)~%extension: ~a~%"
-                 (bridge-url bridge) (bridge-version bridge)
-                 (browser-label (preferred-browser bridge))
-                 (let ((chosen (preferred-browser bridge)))
-                   (cond ((< 1 (length ours)) (profiles-line ours))
-                         ((and (zerop (length ours)) (plusp (length profiles)))
-                          (wrong-browser-text chosen profiles))
-                         ((null age)
-                          (format nil "never polled: ~a"
-                                  (diagnosis-next-step (browser-diagnosis chosen))))
-                         ((bridge-connected-p bridge)
-                          (let ((warnings (append (connected-warnings chosen)
-                                                  (when (foreign-polling-p bridge)
-                                                    (list (foreign-client-note
-                                                           (bridge-foreign-name bridge)))))))
-                            (if warnings
-                                (format nil "connected (~a, last poll ~ds ago)~@[; ~{~a~^; ~}~]"
-                                        (or (bridge-client-name bridge) "unnamed")
-                                        (or age 0) warnings)
-                                (status-connected-text profiles chosen
-                                                       (bridge-client-name bridge) age))))
-                         (t (format nil "not polling (last seen ~ds ago): ~a" age
-                                    (diagnosis-next-step (browser-diagnosis chosen))))))))))
+    (let ((chosen (effective-browser session-id bridge))
+          (target-profile (effective-profile session-id)))
+      (cond
+        ((null bridge)
+         (format out "bridge: not running (cell not started)~%"))
+        ((relay-p bridge)
+         (multiple-value-bind (owner accepted) (relay-owner bridge)
+           (cond
+             (accepted
+              (let* ((seen (and owner (nlk:json-value owner :number "lastSeenAt")))
+                     (age (and seen (- (get-universal-time) seen)))
+                     (profiles (status-profiles owner))
+                     (foreign-origin (owner-foreign-origin-polling-p owner))
+                     (warnings (append (connected-warnings chosen)
+                                       (when (nlk:json-value owner :text "foreignClient")
+                                         (list (foreign-client-note
+                                                (nlk:json-value owner :text "foreignClient"))))
+                                       (when foreign-origin
+                                         (list (foreign-origin-note chosen))))))
+                (format out "bridge: ~a, served by another process; this one relays to it ~
+                             (advertising extension ~a; browser ~a)~%extension: ~a~%"
+                        (bridge-url bridge) (or (and owner (nlk:json-value owner :text "version")) "?")
+                        (browser-label (preferred-browser bridge))
+                        (status-extension-line profiles chosen target-profile
+                                               (nlk:json-value owner :boolean "connected")
+                                               age
+                                               (nlk:json-value owner :text "clientName")
+                                               warnings
+                                               :foreign-origin-p foreign-origin))))
+             (owner (format out "bridge: ~a~%" (refused-secret-text bridge)))
+             (t (format out "bridge: ~a is held by a process that is not a Chrome bridge~%"
+                        (bridge-url bridge))))))
+        (t
+         (let* ((age (poll-age-seconds bridge))
+                (profiles (live-profiles bridge))
+                (foreign-origin (foreign-origin-polling-p bridge))
+                (warnings (append (connected-warnings chosen)
+                                  (when (foreign-polling-p bridge)
+                                    (list (foreign-client-note (bridge-foreign-name bridge))))
+                                  (when foreign-origin
+                                    (list (foreign-origin-note chosen))))))
+           (format out "bridge: ~a (advertising extension ~a; browser ~a)~%extension: ~a~%"
+                   (bridge-url bridge) (bridge-version bridge)
+                   (browser-label (preferred-browser bridge))
+                   (status-extension-line profiles chosen target-profile
+                                          (bridge-connected-p bridge)
+                                          age
+                                          (bridge-client-name bridge)
+                                          warnings
+                                          :foreign-origin-p foreign-origin))))))
     (format out "session ~a: background ~:[off~;on~]; target ~a~@[ profile ~a~]"
             (or session-id "none bound") (session-background session-id)
             (if (stringp session-id)
