@@ -17,7 +17,7 @@ settings and the registry restored on unwind."
      ;; Onboard's opener and config seams are harmless stand-ins: a test never
      ;; starts a browser or writes the operator's config.
      (with-saved-globals ((chrome::*bridge-port* ,port-var) chrome::*bridge*
-                          chrome::*screenshot-dir* chrome::*background* chrome::*browser*
+                          chrome::*screenshot-dir* chrome::*background* chrome::*browser* chrome::*profile*
                           nle::*registered-commands*
                           (chrome::*open-command*
                            (lambda (browser) (declare (ignore browser)) '(("true"))))
@@ -100,11 +100,11 @@ settings and the registry restored on unwind."
       (multiple-value-bind (text dialog) (slash-chrome "" sid)
         (is (search "never polled" text) "bare /chrome says where the bridge stands")
         (is-present (rows (and dialog (nle::json-array dialog "rows"))) "and answers its panel"
-          (is (equal '("/chrome status" "/chrome doctor" "/chrome onboard"
+          (is (equal '("/chrome status" "/chrome doctor" "/chrome onboard" "/chrome profile"
                        "/chrome background on" "/chrome background off" "/chrome browser")
                      (map 'list (lambda (row) (nle::json-value row :text "run" "enter")) rows)) "a row runs each line")
-          (is (equal '("" "" "" "●" "" "") (map 'list (lambda (row) (nle::json-value row :string "mark")) rows)))))
-      (is (= 4 (length (nle::json-array (nth-value 1 (slash-chrome "" nil)) "rows"))) "no session, no background rows")
+          (is (equal '("" "" "" "" "●" "" "") (map 'list (lambda (row) (nle::json-value row :string "mark")) rows)))))
+      (is (= 5 (length (nle::json-array (nth-value 1 (slash-chrome "" nil)) "rows"))) "no session, no background rows")
       (is (search "No session bound" (slash-chrome "background on" nil)))
       (let ((text (slash-chrome "onboard" sid)))
         (is (search "chrome://extensions" text))
@@ -136,8 +136,18 @@ settings and the registry restored on unwind."
         (setf sent (reverse sent))
         (is (equal '("tab.version" "page.navigate" "page.evaluate" "page.probe" "automation.cleanup")
                    (mapcar #'first sent)))
-        (is (every (lambda (entry) (equal "doctor" (second entry))) sent))
-        (is (equal (format nil "http://127.0.0.1:~d/status" port) (third (second sent))))))))
+        ;; The doctor's sessionKey is per home and per run: never a shared "doctor".
+        (is (every (lambda (entry)
+                     (let ((key (second entry)))
+                       (and (stringp key)
+                            (uiop:string-prefix-p (format nil "doctor:~a:" (chrome::%home-scope-digest)) key))))
+                   sent))
+        (is (= 1 (length (remove-duplicates (mapcar #'second sent) :test #'string=))))
+        (is (equal (format nil "http://127.0.0.1:~d/status" port) (third (second sent))))
+        (let ((first-doctor-key (second (first sent))))
+          (setf sent '())
+          (slash-chrome "doctor" sid)
+          (is (not (equal first-doctor-key (second (first (reverse sent)))))) "a second doctor run gets a fresh sessionKey")))))
 
 (deftest chrome-cell-installs-the-extension-under-the-home ()
   ;; The folder the operator loads is a copy under the home, refreshed when the
@@ -603,3 +613,235 @@ settings and the registry restored on unwind."
             (is (equal "brave" saved))
             (is (search "brave://extensions" text))
             (is (search (namestring (chrome::extension-directory)) text))))))))
+
+;;; --- multi-home / profile gaps: lifecycle, session profile, doctor ----------
+
+(deftest chrome-cell-session-browser-and-profile-commands (with-chrome-session (sid))
+  (let ((other (ensure-durable-session "s-chrome-other"))
+        (saved nil))
+    (with-chrome-port (port)
+      (with-saved-globals ((chrome::*config-read* (lambda (path) (declare (ignore path)) saved))
+                           (chrome::*config-write* (lambda (path value)
+                                                     (declare (ignore path value))
+                                                     (setf saved value))))
+        (with-cell-stop ((chrome-start "background" t))
+          ;; Nothing set: the session follows the home choice.
+          (is (null (chrome::session-target-browser sid)))
+          (is (null (chrome::session-target-profile sid)))
+          (is (search "Chrome profile: auto" (slash-chrome "profile" sid)))
+          (is (search "browser Google Chrome" (slash-chrome "profile" sid)))
+          ;; /chrome profile ID sets this session's profile override only.
+          (let ((text (slash-chrome "profile p-2" sid)))
+            (is (search "Chrome profile: p-2" text))
+            (is (search "this session" text)))
+          (is (equal "p-2" (chrome::session-target-profile sid)))
+          (is (null (chrome::session-target-browser sid)) "profile leaves browser to the home choice")
+          (is (search "profile p-2 (this session" (slash-chrome "status" sid)))
+          ;; The panel names the profile target and the browser.
+          (multiple-value-bind (text dialog) (slash-chrome "" sid)
+            (declare (ignore text))
+            (let* ((dialog-rows (nle::json-array dialog "rows"))
+                   (profile-row (aref dialog-rows 3)))
+              (is (equal "/chrome profile" (nle::json-value profile-row :text "run" "enter")))
+              (is (search "Profile: p-2" (nle::json-value profile-row :text "label")))
+              (is (search "profile p-2" (nle::json-value profile-row :text "detail")))))
+          ;; Another session keeps its own browser and profile overrides.
+          (chrome::set-session-browser sid "brave")
+          (chrome::set-session-browser other "edge")
+          (chrome::set-session-profile other "q-9")
+          (is (equal "brave" (chrome::session-target-browser sid)))
+          (is (equal "p-2" (chrome::session-target-profile sid)))
+          ;; /chrome browser saves the home choice and clears THIS session's
+          ;; browser and profile overrides; other sessions keep theirs.
+          (is (search "Chrome browser: Microsoft Edge" (slash-chrome "browser edge" sid)))
+          (is (equal "edge" saved))
+          (is (null (chrome::session-target-browser sid)))
+          (is (null (chrome::session-target-profile sid)))
+          (is (equal "edge" (chrome::session-target-browser other)) "other session keeps its browser")
+          (is (equal "q-9" (chrome::session-target-profile other)) "other session keeps its profile")
+          ;; auto clears this session's profile override, back to the home choice.
+          (chrome::set-session-profile sid "p-3")
+          (let ((text (slash-chrome "profile auto" sid)))
+            (is (search "Chrome profile: auto" text))
+            (is (search "home" text)))
+          (is (null (chrome::session-target-profile sid)))
+          ;; No session bound: profile acts on a session like background does.
+          (is (search "No session bound" (slash-chrome "profile p-4" nil)))
+          (is (search "No session bound" (slash-chrome "profile auto" nil))))))))
+
+(deftest chrome-cell-profile-config-validates-and-sets-target (with-chrome-port (port))
+  (flet ((settings (profile)
+           (nlk:section-settings (nlk:find-section '("chrome")) (nlk:json-object "profile" profile))))
+    (is (equal "p-2" (getf (settings "p-2") :profile)))
+    (is (equal "" (getf (settings "") :profile)) "blank means any live profile")
+    (is (equal "" (getf (nlk:section-settings (nlk:find-section '("chrome")) (nlk:json-object)) :profile)) "absent defaults to blank")
+    (is (signals-error nlk:config-refusal (settings 5)) "a non-string profile refuses")
+    (is (signals-error nlk:config-refusal (settings "a b")) "an id with a space refuses"))
+  (is (signals-error nlk:config-refusal (chrome-start "profile" 5)))
+  (is (signals-error nlk:config-refusal (chrome-start "profile" "a b")))
+  (with-cell-stop ((chrome-start "profile" "p-2"))
+    (is (equal "p-2" chrome::*profile*))
+    (is (search "profile p-2 (home)" (chrome::session-target-text nil))))
+  (with-cell-stop ((chrome-start "profile" ""))
+    (is (null chrome::*profile*) "blank profile setting leaves the target untargeted")))
+
+(deftest chrome-cell-extension-install-is-upgrade-only-and-locked (with-temp-workspace (dir))
+  ;; connector-home is the profiles directory's parent: DIR is this test's own home.
+  (with-saved-globals ((nlk:*profiles-directory* (merge-pathnames "profiles/" dir))
+                       (nlk::*folder-lock-wait* 1))
+    (let* ((folder (chrome::extension-directory))
+           (manifest (merge-pathnames "manifest.json" folder))
+           (worker (merge-pathnames "service_worker.js" folder))
+           (vendored (chrome::vendored-extension-version))
+           (lock-path (nlk:folder-lock-path (chrome::connector-home))))
+      (is (equal (namestring dir) (namestring (chrome::connector-home))))
+      (is (eql -1 (chrome::version-compare "0.15.51.7" "0.15.51.10")) "semver compares components as numbers, not text")
+      (is (eql 0 (chrome::version-compare "1.2" "1.2.0")) "missing components count as zero")
+      (is (eql 1 (chrome::version-compare "2.0" "1.9.9")))
+      (is (null (chrome::version-compare "dev" "1.0")) "an unreadable version is not comparable")
+      ;; Fresh install copies the shipped version, manifest.json last.
+      (is (equal folder (chrome::install-extension)))
+      (is (equal vendored (chrome::manifest-field folder "version")))
+      ;; Upgrade-only: a newer copy already in place is never downgraded by an
+      ;; older build starting.
+      (write-temp-file manifest "{\"version\": \"99.0.0\"}")
+      (write-temp-file worker "// newer copy")
+      (chrome::install-extension)
+      (is (equal "99.0.0" (chrome::manifest-field folder "version")) "newer copy kept")
+      (is (equal "// newer copy" (uiop:read-file-string worker)) "its files untouched")
+      ;; An older copy is refreshed to the shipped version.
+      (write-temp-file manifest "{\"version\": \"0.0.1\"}")
+      (chrome::install-extension)
+      (is (equal vendored (chrome::manifest-field folder "version")))
+      (is (not (equal "// newer copy" (uiop:read-file-string worker))))
+      ;; Atomic writes leave no temp files behind.
+      (let ((expected (mapcar #'file-namestring (uiop:directory-files (chrome::shipped-extension-directory)))))
+        (is (null (set-difference (mapcar #'file-namestring (uiop:directory-files folder)) expected
+                                  :test #'equal)) "the copy holds only the shipped files"))
+      ;; Under the connector folder lock: a foreign process holding it keeps an
+      ;; older copy untouched, and the next install upgrades once released.
+      (write-temp-file manifest "{\"version\": \"0.0.2\"}")
+      (ensure-directories-exist lock-path)
+      (with-folder-lock-holder (lock-path)
+        (is (signals-error error (chrome::install-extension)) "refused while another process holds the folder lock")
+        (is (equal "0.0.2" (chrome::manifest-field folder "version")) "nothing written while the lock was held"))
+      (chrome::install-extension)
+      (is (equal vendored (chrome::manifest-field folder "version")) "upgraded once the lock is free"))))
+
+(deftest chrome-cell-bridge-token-rereads-under-lock-and-serializes-threads (with-temp-workspace (dir))
+  (with-saved-globals ((nlk:*profiles-directory* (merge-pathnames "profiles/" dir))
+                       (nlk::*folder-lock-wait* 2))
+    (let* ((first (chrome::bridge-token))
+           (file (chrome::secret-file))
+           (digits "0123456789abcdef"))
+      (is (equal file (merge-pathnames "bridge-secret.txt" (chrome::extension-directory))))
+      (is (equal first (chrome::bridge-token)) "reuses the stored secret")
+      (is (>= (length first) 32))
+      (is (every (lambda (c) (digit-char-p c 16)) first))
+      ;; Two threads cold-starting together serialize and mint or read ONE secret.
+      (delete-file file)
+      (let* ((start (bt2:make-semaphore :name "chrome-token-start"))
+             (results (make-array 2 :initial-element nil))
+             (threads (loop for i below (length results)
+                            collect (let ((slot i))
+                                      (nlk:spawn "chrome-token-racer"
+                                        (bt2:wait-on-semaphore start)
+                                        (setf (aref results slot) (chrome::bridge-token)))))))
+        (bt2:signal-semaphore start :count (length results))
+        (mapc (lambda (thread) (bt2:join-thread thread)) threads)
+        (is (equal (aref results 0) (aref results 1)) "two cold starts mint one secret")
+        (is (equal (aref results 0) (chrome::bridge-token)) "and the file holds it"))
+      ;; A foreign process holds the connector lock while a peer's secret lands:
+      ;; the waiting call re-reads the file inside the lock instead of minting
+      ;; over it (no split-brain secret between two cold starts).
+      (let ((written (coerce (loop for i below 64 collect (char digits (mod i 16))) 'string))
+            (got nil)
+            (waiting (bt2:make-semaphore :name "chrome-token-waiting"))
+            (thread nil)
+            (lock-path (nlk:folder-lock-path (chrome::connector-home))))
+        (ensure-directories-exist lock-path)
+        (with-folder-lock-holder (lock-path)
+          (setf thread (nlk:spawn "chrome-token-waiter"
+                         (bt2:signal-semaphore waiting)
+                         (setf got (chrome::bridge-token))))
+          (is (bt2:wait-on-semaphore waiting :timeout 5))
+          (sleep 0.2)
+          (is (null got) "the call waits while the folder lock is held")
+          (nlk:write-file-atomically file (format nil "~a~%" written)
+                                     :mode #o600 :directory-mode #o700))
+        (bt2:join-thread thread)
+        (is (equal written got) "the waiter re-reads the peer's secret inside the lock")
+        (is (equal written (chrome::bridge-token)) "and keeps it")))))
+
+(defmacro with-test-owner ((port-var owner-var &key (secret '(chrome::make-bridge-secret))) &body body)
+  "A local bridge on an ephemeral port, OWNER-VAR bound, port PORT-VAR."
+  `(let* ((,port-var (temp-gateway-port))
+          (,owner-var (chrome::start-bridge :port ,port-var :version "0.15.51.7" :secret ,secret)))
+     (nlk:with-cleanup ((chrome::stop-bridge ,owner-var))
+       ,@body)))
+
+(defmacro with-test-relay ((relay-var port secret) &body body)
+  "OPEN-BRIDGE of PORT bound as RELAY-VAR and CHROME::*BRIDGE*; stopped on unwind."
+  `(with-saved-globals (chrome::*bridge*)
+     (let ((,relay-var (chrome::open-bridge :port ,port :secret ,secret :version "0.15.51.7")))
+       (nlk:with-cleanup ((chrome::stop-bridge ,relay-var) (chrome::close-bridge))
+         (setf chrome::*bridge* ,relay-var)
+         ,@body))))
+
+(deftest chrome-cell-doctor-relay-timeout-and-foreign-client ()
+  (with-saved-globals ((chrome::*long-poll-seconds* 0.5)
+                       (chrome::*profile-quiet-seconds* 2)
+                       (chrome::*doctor-timeout-seconds* 0.25))
+    (let ((secret (chrome::make-bridge-secret))
+          (port nil))
+      (with-test-owner (port owner :secret secret)
+        (with-test-relay (relay port secret)
+          ;; An extension connected through the owner that never answers in time:
+          ;; the relayed doctor surfaces the timeout itself, never a bare line.
+          (with-cell-stop ((start-fake-extension port (lambda (command)
+                                                        (declare (ignore command))
+                                                        (sleep 1.2)
+                                                        (values t (nlk:json-object "ok" t)))
+                                                  :secret secret :origin +fake-origin+
+                                                  :browser "chrome" :instance "p1"))
+            (is (await () (chrome::bridge-connected-p owner)))
+            (let ((text (chrome::do-doctor)))
+              (is (search "Chrome doctor:" text))
+              (is (search "Timed out" text) "relay doctor names the timeout")
+              (is (not (search "extension connected" text)))))
+          ;; Another extension polling the port is named by the owner's
+          ;; foreignClient: relayed status and doctor warn about it.
+          (with-cell-stop ((start-fake-extension port #'echo-handler
+                                                  :secret secret :origin +fake-origin+
+                                                  :name "Nodecode Chrome Connector fake"
+                                                  :browser "chrome" :instance "p1"))
+            (is (await () (chrome::bridge-connected-p owner)))
+            (with-cell-stop ((start-fake-extension port #'echo-handler
+                                                    :secret secret :origin +fake-origin+
+                                                    :name "Pi Chrome Connector abc"
+                                                    :browser "chrome" :instance "p2"))
+              (is (await () (search "Pi Chrome Connector abc"
+                                    (or (nlk:json-value (nth-value 1 (bridge-http port :get "/status"))
+                                                        :text "foreignClient")
+                                        ""))))
+              (is (search "another extension 'Pi Chrome Connector abc' is polling the port too"
+                          (chrome::connection-line)))
+              (let ((text (chrome::do-doctor)))
+                (is (search "Pi Chrome Connector abc" text) "doctor warns about the foreign client the owner sees")))))))))
+
+(deftest chrome-cell-doctor-local-foreign-client-warning ()
+  ;; A foreign poller's name reaches the doctor report from the local bridge.
+  (with-chrome-bridge (port bridge :version "0.15.51.7")
+    (with-cell-stop ((start-fake-extension port #'echo-handler
+                                            :name "Nodecode Chrome Connector fake"
+                                            :browser "chrome" :instance "p1"))
+      (is (await () (chrome::bridge-connected-p bridge)))
+      (with-cell-stop ((start-fake-extension port #'echo-handler
+                                              :name "Pi Chrome Connector abc"
+                                              :browser "chrome" :instance "p2"))
+        (is (await () (chrome::foreign-polling-p bridge)))
+        (let ((text (chrome::do-doctor)))
+          (is (search "Chrome doctor: extension" text))
+          (is (search "Pi Chrome Connector abc" text) "a second extension polling the port is warned about"))
+        (is (search "another extension 'Pi Chrome Connector abc' is polling the port too"
+                    (chrome::connection-line)) "the local status line names the foreign poller too")))))

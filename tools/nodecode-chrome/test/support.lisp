@@ -105,3 +105,36 @@ so SEND finds it, preferring BROWSER; stop it on unwind."
                                                  :browser ,browser)
                chrome::*bridge* ,bridge-var)
          ,@body))))
+
+;;; --- a foreign process holding a folder lock ---------------------------------
+
+(defun folder-lock-holder-argv (path)
+  "The argv of a child that takes the exclusive lock on PATH the way
+WITH-FOLDER-LOCK's lock-folder does, prints `locked' and holds it 30 s."
+  #-win32
+  (list "python3" "-c"
+        "import fcntl,sys,time
+f=open(sys.argv[1],'w')
+fcntl.lockf(f,fcntl.LOCK_EX|fcntl.LOCK_NB)
+print('locked',flush=True)
+time.sleep(30)"
+        (namestring path))
+  #+win32
+  (list "powershell" "-NoProfile" "-Command"
+        (format nil "$f = [IO.File]::Open(~a, 'OpenOrCreate', 'ReadWrite', 'None'); [Console]::Out.Write('locked' + [char]10); [Console]::Out.Flush(); Start-Sleep 30"
+                (let ((quoted (with-output-to-string (out)
+                                (write-char #\' out)
+                                (loop for char across (uiop:native-namestring path)
+                                      do (when (char= char #\') (write-char char out))
+                                         (write-char char out))
+                                (write-char #\' out))))
+                  quoted))))
+
+(defmacro with-folder-lock-holder ((path) &body body)
+  "Run BODY while a child process holds the exclusive lock on PATH, after
+asserting it took it; the child is ended on unwind."
+  (let ((holder (gensym "HOLDER")))
+    `(let ((,holder (uiop:launch-program (folder-lock-holder-argv ,path) :output :stream)))
+       (nlk:with-cleanup ((uiop:terminate-process ,holder) (uiop:wait-process ,holder))
+         (is (equal "locked" (read-line (uiop:process-info-output ,holder) nil)) "the foreign lock holder took the lock")
+         ,@body))))
